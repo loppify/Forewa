@@ -1,5 +1,6 @@
 package org.rostyslav.forewa.skill.goal;
 
+import org.rostyslav.forewa.skill.SkillNode;
 import org.springframework.data.repository.CrudRepository;
 import org.springframework.stereotype.Repository;
 
@@ -19,4 +20,6 @@ public interface GoalRepository extends CrudRepository<SkillGoal, UUID> {
     boolean existsSkillGoalByStatusAndSkillNode_Id(GoalStatus status, UUID skillNodeId);
 
     List<SkillGoal> findAllBySkillNodeId(UUID id);
+
+    SkillGoal findSkillGoalBySkillNodeAndStatus(SkillNode skillNode, GoalStatus status);
 }

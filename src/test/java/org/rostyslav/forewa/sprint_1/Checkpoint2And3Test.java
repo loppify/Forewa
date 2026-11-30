@@ -1,4 +1,4 @@
-package org.rostyslav.forewa;
+package org.rostyslav.forewa.sprint_1;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

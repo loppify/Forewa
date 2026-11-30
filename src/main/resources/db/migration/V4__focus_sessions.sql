@@ -3,7 +3,7 @@ CREATE TABLE focus_sessions
     id                       UUID           NOT NULL,
     user_id                  UUID           NOT NULL,
     skill_id                 UUID           NOT NULL,
-    status                   VARCHAR(255),
+    status                   VARCHAR(255)   NOT NULL,
     started_at               TIMESTAMPTZ(6) NOT NULL,
     stopped_at               TIMESTAMPTZ(6),
     raw_elapsed_seconds      INTEGER,
@@ -15,9 +15,9 @@ CREATE TABLE focus_sessions
     note                     TEXT,
     corrected                BOOLEAN        NOT NULL,
     correction_note          TEXT,
-    created_at               TIMESTAMPTZ(6),
-    updated_at               TIMESTAMPTZ(6),
-    version                  BIGINT,
+    created_at               TIMESTAMPTZ(6) NOT NULL,
+    updated_at               TIMESTAMPTZ(6) NOT NULL,
+    version                  BIGINT         NOT NULL,
     CONSTRAINT pk_focus_sessions PRIMARY KEY (id)
 );
 
@@ -39,4 +39,3 @@ CREATE INDEX idx_focus_session_skill_started
 
 CREATE INDEX idx_focus_session_user_reward_date
     ON focus_sessions(user_id, reward_local_date);
-

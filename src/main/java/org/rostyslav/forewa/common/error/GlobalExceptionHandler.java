@@ -5,6 +5,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.authorization.method.HandleAuthorizationDenied;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -58,6 +59,15 @@ public class GlobalExceptionHandler {
         return problem;
     }
 
+    @ExceptionHandler(ActiveGoalRequired.class)
+    public ProblemDetail handleActiveGoalRequired(ActiveGoalRequired e) {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.CONFLICT);
+        problem.setTitle("Active goal required");
+        problem.setDetail("Set an active goal for this skill before starting focus.");
+        problem.setProperty("code", "ACTIVE_GOAL_REQUIRED");
+        return problem;
+    }
+
 
     @ExceptionHandler(InvalidGoalTransition.class)
     public ProblemDetail handleInvalidGoalTransition(InvalidGoalTransition e) {
@@ -81,17 +91,17 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleDataIntegrityViolation(DataIntegrityViolationException e) {
         Throwable cause = e;
         while (cause != null) {
-            if (cause instanceof ConstraintViolationException constraintException &&
-                    "one_active_goal_per_skill_constraint".equals(constraintException.getConstraintName())) {
-                ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.CONFLICT);
-                problem.setTitle("Active goal already exists");
-                problem.setDetail("An active goal already exists.");
-                problem.setProperty("code", "ACTIVE_GOAL_ALREADY_EXISTS");
-                return problem;
+            if (cause instanceof ConstraintViolationException constraintException) {
+                String name = constraintException.getConstraintName();
+                if ("one_active_goal_per_skill_constraint".equals(name)) {
+                    return handleActiveGoalAlreadyExists(new ActiveGoalAlreadyExists("An active goal already exists."));
+                }
+                if ("uq_focus_session_one_active_per_user".equals(name)) {
+                    return activeFocusConflict();
+                }
             }
             cause = cause.getCause();
         }
-        assert e != null;
         throw e;
 
     }
@@ -131,6 +141,18 @@ public class GlobalExceptionHandler {
         problem.setTitle("Invalid request");
         problem.setDetail("The request contains invalid data.");
         problem.setProperty("code", "INVALID_REQUEST");
+        return problem;
+    }
+    @ExceptionHandler(FocusAlreadyActive.class)
+    public ProblemDetail handleFocusAlreadyActive(FocusAlreadyActive e) {
+        return activeFocusConflict();
+    }
+
+    private ProblemDetail activeFocusConflict() {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.CONFLICT);
+        problem.setTitle("Active focus already exists");
+        problem.setDetail("You already have an active focus session.");
+        problem.setProperty("code", "FOCUS_ALREADY_ACTIVE");
         return problem;
     }
 }

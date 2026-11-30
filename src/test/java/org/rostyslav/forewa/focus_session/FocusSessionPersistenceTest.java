@@ -1,0 +1,523 @@
+package org.rostyslav.forewa.focus_session;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.rostyslav.forewa.auth.UserAccount.UserAccount;
+import org.rostyslav.forewa.auth.UserAccount.UserAccountRepository;
+import org.rostyslav.forewa.auth.UserAccount.UserAccountService;
+import org.rostyslav.forewa.common.error.GlobalExceptionHandler;
+import org.rostyslav.forewa.path.PathRepository;
+import org.rostyslav.forewa.path.PersonalPath;
+import org.rostyslav.forewa.skill.NodeType;
+import org.rostyslav.forewa.skill.SkillNode;
+import org.rostyslav.forewa.skill.SkillRepository;
+import org.rostyslav.forewa.skill.goal.GoalRepository;
+import org.rostyslav.forewa.skill.goal.GoalStatus;
+import org.rostyslav.forewa.skill.goal.SkillGoal;
+import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.http.MediaType;
+import org.springframework.security.oauth2.core.oidc.user.OidcUser;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oidcLogin;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@ActiveProfiles("test")
+@AutoConfigureMockMvc
+@Testcontainers
+class FocusSessionPersistenceTest {
+    private static final String FOCUS_SESSIONS = "/api/v1/focus-sessions";
+    // In Berlin this is already the next day, so a UTC date would fail the snapshot test.
+    private static final Instant FIXED_NOW = Instant.parse("2026-11-25T23:30:00Z");
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:latest");
+
+    @Autowired Flyway flyway;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired TransactionTemplate transactions;
+    @Autowired UserAccountService accounts;
+    @Autowired UserAccountRepository users;
+    @Autowired PathRepository paths;
+    @Autowired SkillRepository skills;
+    @Autowired GoalRepository goals;
+    @MockitoSpyBean FocusSessionRepository sessions;
+    @Autowired MockMvc mvc;
+    @Autowired GlobalExceptionHandler errors;
+    @PersistenceContext EntityManager entityManager;
+
+    @Test
+    void migrationAndJpaMappingPersistAnActiveSession() {
+        assertThat(flyway.info().applied())
+                .extracting(info -> info.getVersion().getVersion())
+                .contains("4");
+
+        for (String column : new String[] { "status", "created_at", "updated_at", "version" }) {
+            assertThat(jdbc.queryForObject("""
+                            SELECT is_nullable FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = 'focus_sessions' AND column_name = ?
+                            """, String.class, column))
+                    .as("%s must be required in PostgreSQL", column)
+                    .isEqualTo("NO");
+        }
+
+        Fixture fixture = fixture();
+        UUID sessionId = persist(fixture, FocusSessionStatus.ACTIVE);
+
+        FocusSession reloaded = transactions.execute(status -> entityManager.find(FocusSession.class, sessionId));
+        assertThat(reloaded).isNotNull();
+        assertThat(reloaded.status).isEqualTo(FocusSessionStatus.ACTIVE);
+        assertThat(reloaded.startedAt).isNotNull();
+        assertThat(reloaded.stoppedAt).isNull();
+        assertThat(reloaded.confirmedSeconds).isNull();
+        assertThat(reloaded.creditedMinutes).isZero();
+        assertThat(reloaded.rewardEligibleSnapshot).isTrue();
+        assertThat(reloaded.rewardLocalDate).isEqualTo(LocalDate.of(2026, 11, 26));
+        assertThat(reloaded.timezoneSnapshot).isEqualTo("Europe/Berlin");
+        assertThat(reloaded.corrected).isFalse();
+        assertThat(reloaded.createdAt).isNotNull();
+        assertThat(reloaded.updatedAt).isNotNull();
+        assertThat(reloaded.version).isNotNull();
+    }
+
+    @Test
+    void databaseRejectsSecondActiveSessionForTheSameUser() {
+        Fixture fixture = fixture();
+        persist(fixture, FocusSessionStatus.ACTIVE);
+
+        assertThatThrownBy(() -> jdbc.update("""
+                        INSERT INTO focus_sessions
+                          (id, user_id, skill_id, status, started_at, credited_minutes,
+                           reward_eligible_snapshot, reward_local_date, timezone_snapshot, corrected,
+                           created_at, updated_at, version)
+                        VALUES (?, ?, ?, 'ACTIVE', now(), 0, false, ?, 'Europe/Berlin', false,
+                                now(), now(), 0)
+                        """, UUID.randomUUID(), fixture.user().getId(), fixture.skill().getId(), LocalDate.now()))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("uq_focus_session_one_active_per_user");
+
+        assertThat(activeCount(fixture.user())).isEqualTo(1);
+    }
+
+    @Test
+    void activeSessionsBelongingToDifferentUsersCanCoexist() {
+        Fixture first = fixture();
+        Fixture second = fixture();
+
+        persist(first, FocusSessionStatus.ACTIVE);
+        persist(second, FocusSessionStatus.ACTIVE);
+
+        assertThat(activeCount(first.user())).isEqualTo(1);
+        assertThat(activeCount(second.user())).isEqualTo(1);
+    }
+
+    @Test
+    void reviewRequiredSessionDoesNotUseTheActiveSlot() {
+        Fixture fixture = fixture();
+        persist(fixture, FocusSessionStatus.REVIEW_REQUIRED);
+        persist(fixture, FocusSessionStatus.ACTIVE);
+
+        assertThat(activeCount(fixture.user())).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM focus_sessions WHERE user_id = ?", Long.class, fixture.user().getId()))
+                .isEqualTo(2L);
+    }
+
+    @Test
+    void persistedOwnershipAndStartSnapshotsCannotBeReassigned() {
+        Fixture original = fixture();
+        Fixture alternate = fixture();
+        UUID sessionId = persist(original, FocusSessionStatus.ACTIVE);
+
+        transactions.executeWithoutResult(transaction -> {
+            FocusSession session = entityManager.find(FocusSession.class, sessionId);
+            session.user = entityManager.getReference(UserAccount.class, alternate.user().getId());
+            session.skill = entityManager.getReference(SkillNode.class, alternate.skill().getId());
+            session.startedAt = Instant.parse("2026-11-24T12:00:00Z");
+            session.rewardEligibleSnapshot = false;
+            session.rewardLocalDate = LocalDate.of(2026, 11, 24);
+            session.timezoneSnapshot = "UTC";
+            session.status = FocusSessionStatus.REVIEW_REQUIRED;
+        });
+
+        FocusSession reloaded = transactions.execute(transaction -> entityManager.find(FocusSession.class, sessionId));
+        assertThat(reloaded.user.getId()).isEqualTo(original.user().getId());
+        assertThat(reloaded.skill.getId()).isEqualTo(original.skill().getId());
+        assertThat(reloaded.startedAt).isEqualTo(Instant.parse("2026-11-25T23:30:00Z"));
+        assertThat(reloaded.rewardEligibleSnapshot).isTrue();
+        assertThat(reloaded.rewardLocalDate).isEqualTo(LocalDate.of(2026, 11, 26));
+        assertThat(reloaded.timezoneSnapshot).isEqualTo("Europe/Berlin");
+        assertThat(reloaded.status).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+    }
+
+    private long activeCount(UserAccount user) {
+        return jdbc.queryForObject(
+                "SELECT count(*) FROM focus_sessions WHERE user_id = ? AND status = 'ACTIVE'",
+                Long.class, user.getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void freshStartPersistsServerTimestampAndRewardSnapshots(boolean rewardEligible) throws Exception {
+        Fixture fixture = fixture();
+        fixture.skill().setRewardEligible(rewardEligible);
+        skills.save(fixture.skill());
+        addActiveGoal(fixture);
+
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            start(fixture).andExpect(status().isOk());
+        }
+
+        FocusSession session = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow();
+        assertThat(session.getSkill().getId()).isEqualTo(fixture.skill().getId());
+        assertThat(session.getStartedAt()).isEqualTo(FIXED_NOW);
+        assertThat(session.getTimezoneSnapshot()).isEqualTo("Europe/Berlin");
+        assertThat(session.getRewardLocalDate()).isEqualTo(LocalDate.of(2026, 11, 26));
+        assertThat(session.isRewardEligibleSnapshot()).isEqualTo(rewardEligible);
+        assertThat(session.getNote()).isEqualTo("Practice note");
+        assertThat(session.getConfirmedSeconds()).isNull();
+        assertThat(session.getCreditedMinutes()).isZero();
+    }
+
+    @Test
+    void startRejectsAnOwnedCategory() throws Exception {
+        Fixture fixture = fixture();
+        fixture.skill().setNodeType(NodeType.CATEGORY);
+        fixture.skill().setRewardEligible(false);
+        skills.save(fixture.skill());
+
+        start(fixture).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SKILL_NOT_TRAINABLE"));
+        assertThat(activeCount(fixture.user())).isZero();
+    }
+
+    @Test
+    void startRejectsAnArchivedSkillEvenWithAnActiveGoal() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        fixture.skill().setArchivedAt(Instant.now());
+        skills.save(fixture.skill());
+
+        start(fixture).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
+        assertThat(activeCount(fixture.user())).isZero();
+    }
+
+    @Test
+    void startDoesNotExposeOrUseAnotherUsersSkill() throws Exception {
+        Fixture requester = fixture();
+        Fixture owner = fixture();
+        addActiveGoal(owner);
+
+        start(requester.user(), owner.skill().getId()).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
+        assertThat(activeCount(requester.user())).isZero();
+        assertThat(activeCount(owner.user())).isZero();
+    }
+
+    @Test
+    void startRejectsMissingAndUnrecognizedTimezones() throws Exception {
+        for (String timezone : new String[] {null, "Mars/Olympus"}) {
+            Fixture fixture = fixture();
+            fixture.user().setTimezone(timezone);
+            users.save(fixture.user());
+            addActiveGoal(fixture);
+
+            start(fixture).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_TIMEZONE"));
+            assertThat(activeCount(fixture.user())).isZero();
+        }
+    }
+
+    @Test
+    void ownedSkillWithOnlyAPlannedGoalReturnsTheDomainConflict() throws Exception {
+        Fixture fixture = fixture();
+        addGoal(fixture, GoalStatus.PLANNED);
+
+        start(fixture).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ACTIVE_GOAL_REQUIRED"));
+        assertThat(activeCount(fixture.user())).isZero();
+    }
+
+    @Test
+    void concurrentStartsReachTheDatabaseAndOnlyOneSucceeds() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+
+        // Wait until both requests have passed the service checks, then let both use the real repository.
+        CyclicBarrier beforeInsert = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            beforeInsert.await(10, TimeUnit.SECONDS);
+            // The spy's default answer delegates to Spring Data's repository proxy.
+            return mockingDetails(invocation.getMock()).getMockCreationSettings()
+                    .getDefaultAnswer().answer(invocation);
+        }).when(sessions).save(any(FocusSession.class));
+
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> start(fixture));
+            var second = executor.submit(() -> start(fixture));
+            var responses = List.of(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS));
+            assertThat(responses).extracting(result -> result.andReturn().getResponse().getStatus())
+                    .containsExactlyInAnyOrder(200, 409);
+            var conflict = responses.stream()
+                    .filter(result -> result.andReturn().getResponse().getStatus() == 409)
+                    .findFirst().orElseThrow();
+            conflict.andExpect(jsonPath("$.code").value("FOCUS_ALREADY_ACTIVE"));
+            assertThat(conflict.andReturn().getResponse().getContentAsString())
+                    .doesNotContain("uq_focus_session_one_active_per_user");
+            assertThat(activeCount(fixture.user())).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void currentSessionReturnsTheSameTimerAndDisplayDataOnRefresh() throws Exception {
+        Fixture fixture = fixture();
+        var goal = addActiveGoal(fixture);
+        Fixture otherUser = fixture();
+        addActiveGoal(otherUser);
+        start(otherUser).andExpect(status().isOk());
+        start(fixture).andExpect(status().isOk());
+        FocusSession session = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow();
+
+        for (int request = 0; request < 2; request++) {
+            current(fixture).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(session.getId().toString()))
+                    .andExpect(jsonPath("$.skillId").value(fixture.skill().getId().toString()))
+                    .andExpect(jsonPath("$.skillName").value(fixture.skill().getName()))
+                    .andExpect(jsonPath("$.goalSummary.id").value(goal.getId().toString()))
+                    .andExpect(jsonPath("$.goalSummary.title").value(goal.getTitle()))
+                    .andExpect(jsonPath("$.status").value("ACTIVE"))
+                    .andExpect(jsonPath("$.startedAt").value(session.getStartedAt().toString()))
+                    .andExpect(jsonPath("$.note").value("Practice note"));
+        }
+    }
+
+    @Test
+    void currentSessionAtExactlyTenHoursStaysActive() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        Instant startedAt = FIXED_NOW.minus(Duration.ofHours(10));
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, startedAt);
+
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            current(fixture).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(id.toString()))
+                    .andExpect(jsonPath("$.status").value("ACTIVE"));
+            start(fixture).andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("FOCUS_ALREADY_ACTIVE"));
+        }
+
+        FocusSession reloaded = sessions.findById(id).orElseThrow();
+        assertThat(reloaded.getStatus()).isEqualTo(FocusSessionStatus.ACTIVE);
+        assertThat(reloaded.getStoppedAt()).isNull();
+        assertThat(reloaded.getRawElapsedSeconds()).isNull();
+    }
+
+    @Test
+    void currentSessionOverTenHoursPersistsReviewWithoutCreditAndFreesTheActiveSlot() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        Instant startedAt = FIXED_NOW.minus(Duration.ofHours(10)).minusSeconds(1);
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, startedAt);
+
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            current(fixture).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(id.toString()))
+                    .andExpect(jsonPath("$.status").value("REVIEW_REQUIRED"))
+                    .andExpect(jsonPath("$.startedAt").value(startedAt.toString()));
+        }
+
+        FocusSession reloaded = sessions.findById(id).orElseThrow();
+        assertThat(reloaded.getStatus()).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+        assertThat(reloaded.getStoppedAt()).isEqualTo(FIXED_NOW);
+        assertThat(reloaded.getRawElapsedSeconds()).isEqualTo(36_001);
+        assertThat(reloaded.getConfirmedSeconds()).isNull();
+        assertThat(reloaded.getCreditedMinutes()).isZero();
+        assertThat(activeCount(fixture.user())).isZero();
+
+        start(fixture).andExpect(status().isOk());
+        FocusSession active = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow();
+        assertThat(active.getId()).isNotEqualTo(id);
+        assertThat(sessions.findById(id).orElseThrow().getStatus()).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+    }
+
+    @Test
+    void staleSessionMovesToReviewAndSecondStartReturnsTheSameConflictCode() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        UUID staleId = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(43_200));
+
+        start(fixture).andExpect(status().isOk());
+        FocusSession stale = sessions.findById(staleId).orElseThrow();
+        assertThat(stale.getStatus()).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+        assertThat(stale.getRawElapsedSeconds()).isGreaterThanOrEqualTo(43_200);
+        FocusSession active = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow();
+        assertThat(active.getId()).isNotEqualTo(staleId);
+        assertThat(active.getNote()).isEqualTo("Practice note");
+        assertThat(active.getTimezoneSnapshot()).isEqualTo("Europe/Berlin");
+        assertThat(active.isRewardEligibleSnapshot()).isTrue();
+
+        start(fixture).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("FOCUS_ALREADY_ACTIVE"));
+        assertThat(activeCount(fixture.user())).isEqualTo(1);
+    }
+
+    @Test
+    void duplicateActiveJpaInsertMapsToThePublicConflict() {
+        Fixture fixture = fixture();
+        persist(fixture, FocusSessionStatus.ACTIVE);
+        FocusSession duplicate = new FocusSession();
+        duplicate.setUser(fixture.user());
+        duplicate.setSkill(fixture.skill());
+        duplicate.setStatus(FocusSessionStatus.ACTIVE);
+        duplicate.setStartedAt(Instant.now());
+        duplicate.setTimezoneSnapshot("Europe/Berlin");
+        duplicate.setRewardLocalDate(LocalDate.of(2026, 11, 26));
+
+        assertThatThrownBy(() -> sessions.save(duplicate))
+                .isInstanceOfSatisfying(DataIntegrityViolationException.class, failure -> {
+                    var problem = errors.handleDataIntegrityViolation(failure);
+                    assertThat(problem.getStatus()).isEqualTo(409);
+                    assertThat(problem.getProperties()).containsEntry("code", "FOCUS_ALREADY_ACTIVE");
+                });
+
+        ConstraintViolationException other = mock(ConstraintViolationException.class);
+        when(other.getConstraintName()).thenReturn("unrelated_constraint");
+        var unrelated = new DataIntegrityViolationException("Unrelated violation", other);
+        assertThatThrownBy(() -> errors.handleDataIntegrityViolation(unrelated)).isSameAs(unrelated);
+    }
+
+    private ResultActions start(Fixture fixture) throws Exception {
+        return start(fixture.user(), fixture.skill().getId());
+    }
+
+    private ResultActions start(UserAccount user, UUID skillId) throws Exception {
+        return mvc.perform(post(FOCUS_SESSIONS)
+                .with(loginAs(user))
+                .with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"skillId":"%s","note":"Practice note"}
+                        """.formatted(skillId)));
+    }
+
+    private ResultActions current(Fixture fixture) throws Exception {
+        return mvc.perform(get(FOCUS_SESSIONS + "/current").with(loginAs(fixture.user())));
+    }
+
+    private RequestPostProcessor loginAs(UserAccount user) {
+        return oidcLogin().idToken(token -> token.claim("sub", user.getGoogleSubject()));
+    }
+
+    private SkillGoal addActiveGoal(Fixture fixture) {
+        return addGoal(fixture, GoalStatus.ACTIVE);
+    }
+
+    private SkillGoal addGoal(Fixture fixture, GoalStatus status) {
+        SkillGoal goal = new SkillGoal();
+        goal.setSkillNode(fixture.skill());
+        goal.setTitle("Practice goal");
+        goal.setSuccessCriterion("Practice for five minutes");
+        goal.setStatus(status);
+        if (status == GoalStatus.ACTIVE) {
+            goal.setStartedAt(Instant.now());
+        }
+        return goals.save(goal);
+    }
+
+    private UUID persist(Fixture fixture, FocusSessionStatus status) {
+        return persist(fixture, status, Instant.parse("2026-11-25T23:30:00Z"));
+    }
+
+    private UUID persist(Fixture fixture, FocusSessionStatus status, Instant startedAt) {
+        return transactions.execute(transaction -> {
+            FocusSession session = new FocusSession();
+            session.user = entityManager.getReference(UserAccount.class, fixture.user().getId());
+            session.skill = entityManager.getReference(SkillNode.class, fixture.skill().getId());
+            session.status = status;
+            session.startedAt = startedAt;
+            session.timezoneSnapshot = fixture.user().getTimezone();
+            session.rewardLocalDate = session.startedAt.atZone(ZoneId.of(session.timezoneSnapshot)).toLocalDate();
+            session.rewardEligibleSnapshot = fixture.skill().getRewardEligible();
+            entityManager.persist(session);
+            entityManager.flush();
+            return (UUID) entityManager.getEntityManagerFactory()
+                    .getPersistenceUnitUtil().getIdentifier(session);
+        });
+    }
+
+    private Fixture fixture() {
+        String subject = UUID.randomUUID().toString();
+        OidcUser googleUser = mock(OidcUser.class);
+        when(googleUser.getSubject()).thenReturn(subject);
+        when(googleUser.getEmail()).thenReturn(subject + "@example.com");
+        when(googleUser.getEmailVerified()).thenReturn(true);
+        UserAccount user = accounts.syncGoogleUser(googleUser);
+        user.setTimezone("Europe/Berlin");
+        user = users.save(user);
+
+        PersonalPath path = new PersonalPath();
+        path.setUser(user);
+        path.setName("Skill path");
+        path = paths.save(path);
+
+        SkillNode skill = new SkillNode();
+        skill.setPath(path);
+        skill.setName("Practice");
+        skill.setNodeType(NodeType.TRAINABLE);
+        skill.setRewardEligible(true);
+        skill = skills.save(skill);
+        return new Fixture(user, skill);
+    }
+
+    private record Fixture(UserAccount user, SkillNode skill) {}
+}

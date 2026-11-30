@@ -133,6 +133,61 @@ This log records the developer's work and learning for career reflection. It dis
 - Added a PostgreSQL-backed MockMvc test covering both editable states and all three closed states, including checks that rejected updates leave title, criterion, and status unchanged.
 - Verification: focused test passed (1 test); subsequent `mvn clean test` passed **33 tests, 0 failures, 0 errors, 0 skipped**. The previous note that implementation remained open is superseded.
 
+## Mentoring agreement update — 2026-11-25
+
+- The developer delegated future JPA entity/domain-type work, supporting Flyway migrations, and meaningful test implementation to the assistant. Services, controllers, security, and frontend remain developer-led unless explicitly delegated for a task.
+- The project Teacher agent instructions were updated accordingly, including links to the current BRD v0.4, Domain Spec v0.3, and Implementation Plan v0.2. This records a workflow preference, not a completed application feature.
+
+## Sprint 2 Checkpoint 1 — focus persistence and JPA review — 2026-11-25
+
+- The developer supplied the `FocusSession` JPA entity, status enum, and V4 Flyway migration with a named PostgreSQL partial unique index for one ACTIVE session per user. The assistant reviewed these against Sprint 2 Checkpoint 1; this does not attribute the assistant's tests to the developer.
+- The assistant authored `FocusSessionPersistenceTest` using PostgreSQL/Testcontainers and JPA/SQL checks: migration and Hibernate schema validation, an ACTIVE session round-trip with snapshots/version, rejection of a second ACTIVE for the same user, independent ACTIVE sessions for different users, and coexistence of REVIEW_REQUIRED with ACTIVE.
+- Verification: focused tests **4 passed**; `mvn clean test` **37 passed, 0 failures, 0 errors, 0 skipped**. The tests establish the named active-session database backstop, not service-level start behavior.
+- Checkpoint 1 remains **in progress**: `FocusSessionRepository` has not been added. Review also found that `status` is nullable in the entity and migration (so null bypasses the ACTIVE index), required audit/version DB columns are nullable, and snapshot/ownership fields lack an explicit immutable-update mapping. These are follow-ups, not verified fixes.
+
+## Sprint 2 JPA hardening — assistant fix — 2026-11-25
+
+- At the developer's explicit request, the assistant made `FocusSession.status` required, aligned both `@ManyToOne` mappings with non-optional ownership, and marked user/skill links plus start-time and reward snapshots as non-updatable in JPA. Lifecycle status and confirmed duration remain mutable.
+- Initially prepared a forward-only V5 as a precaution against changing an applied V4. The developer later confirmed V4 had not been applied to a persistent database, so the constraints were merged into V4 and the unused V5 was removed.
+- Extended the assistant-authored PostgreSQL persistence tests to verify the migration and required columns, and to reload a session after attempted snapshot reassignment while allowing a valid status change. Focused test run before the merge: **5 passed**; full `mvn clean test`: **38 passed, 0 failures, 0 errors, 0 skipped**.
+- The developer elected to create `FocusSessionRepository` when needed; it remains absent, and Sprint 2 Checkpoint 1 should not be called complete by the formal checklist yet. The JPA/migration defects from the earlier review are resolved for fresh test databases; updating a pre-existing local database has not been independently checked.
+
+## Sprint 2 migration consolidation — 2026-11-25
+
+- The developer confirmed V4 had not been applied to a persistent database and asked to combine V4 and V5. The assistant made `status`, `created_at`, `updated_at`, and `version` required directly in V4, removed the unapplied V5, and updated the migration test. The partial unique ACTIVE-per-user index remains unchanged.
+- Verification: `mvn clean test` after consolidation passed **38 tests, 0 failures, 0 errors, 0 skipped** with a fresh PostgreSQL Testcontainer. This does not verify an existing local database; the developer's V4-unapplied confirmation governs the migration choice.
+
+## Sprint 2 snapshot semantics — 2026-11-26
+
+- Clarified that a focus session stores the user's timezone, the start date in that timezone, and the skill's reward eligibility as they were at session start. Persistence tests that supply these values do not verify that the Start Focus service computes them.
+- The focused test run did not reach execution: the in-progress service called `setRewardLocalDate()` without its required `LocalDate` argument. Service derivation remains unverified.
+- Follow-up review: the developer added the timezone-to-local-date conversion. `mvn -Dtest=FocusSessionPersistenceTest test` now passes all 5 tests, including the updated midnight-boundary persistence fixture. These tests do not call Start Focus. Checkpoint 2 remains in progress: route mapping, required session fields, eligibility snapshot, and stale-session/conflict handling still need work.
+- Second review, 2026-11-26: the developer corrected the route and request validation, populated the required session fields, copied skill reward eligibility, and added the ten-hour check. The five persistence tests passed again. Start Focus still needs an atomic stale-session update and insert, elapsed time based on `startedAt`, review timestamps/duration, timezone validation, and consistent duplicate-start error handling. The endpoint itself was not exercised.
+
+## Sprint 2 Start Focus review — 2026-11-27
+
+- The developer put stale-session normalization and session creation in one service transaction, switched elapsed time to `startedAt`, and began recording `stoppedAt`. Review found that raw elapsed seconds are still hardcoded to the ten-hour threshold, and timezone validation, note persistence, and uniform duplicate-start errors remain open.
+- `mvn -Dtest=FocusSessionPersistenceTest test`: **5 passed**. This verifies persistence and the database index, not the Start Focus endpoint or concurrent request behavior.
+- Follow-up: the developer now stores actual elapsed seconds and the request note, queries by the session owner, and uses `FOCUS_ALREADY_ACTIVE` in both service pre-checks. The five persistence tests passed again. Remaining review findings: null or unrecognized timezone handling, missing active-goal error wiring, and mapping PostgreSQL's named focus-session constraint to the same conflict response. No endpoint or concurrency behavior was verified in this run.
+
+## Sprint 2 Start Focus fixes — 2026-11-27
+
+- At the developer's request, the assistant fixed timezone validation, wired the missing-active-goal conflict, and mapped the named PostgreSQL focus-session uniqueness violation to the existing `409 FOCUS_ALREADY_ACTIVE` response.
+- Added regression coverage for invalid timezones, missing active goals, stale-session rollover, sequential duplicate starts, and translation of a real duplicate JPA insert. `mvn clean test`: **42 passed, 0 failures, 0 errors, 0 skipped**. Concurrent HTTP starts were not exercised in this run.
+
+## Sprint 2 Checkpoint 3 — test design — 2026-11-27
+
+- Reviewed the current-session requirements and focus code. Existing tests cover stale rollover through Start Focus, not through GET; the current-session GET route was not found in the inspected source.
+- Identified the next tests: repeated GET preserves session identity and start time, a fixed clock makes the exact ten-hour boundary deterministic, and an over-ten-hour GET persists review status without awarding XP or blocking the next start. No new tests were written or run in this review.
+- Clarified that “goal summary” is a small display DTO for the current timer, not the full goal entity. The spec does not define its exact fields; suggested starting with the active goal's ID and title, and adding the success criterion only if the timer displays it.
+- Follow-up, 2026-11-29: `GET /api/v1/focus-sessions/current` is now present. Ran the existing `FocusSessionPersistenceTest`: **9 passed**. The run verified the existing persistence and Start Focus scenarios, but did not exercise GET. Open coverage: fresh starts, category/archived/foreign skills, simultaneous starts, and GET refresh and time-boundary behavior. No test source was changed during this review.
+
+## Sprint 2 Checkpoints 2 and 3 — API verification — 2026-11-29
+
+- The developer implemented the Start Focus and Current Session flows, with previously logged assistant fixes. At the developer's request, the assistant added PostgreSQL-backed MockMvc tests for successful starts, timezone and reward snapshots, skill and goal guards, ownership, and simultaneous starts. The race test lets both requests pass the service checks before inserting: PostgreSQL rejects one insert, the API returns `409 FOCUS_ALREADY_ACTIVE` without exposing the constraint name, and one active session survives.
+- Added repeated current-session reads and deterministic ten-hour boundary checks. Exactly ten hours stays `ACTIVE`; one second later, GET persists `REVIEW_REQUIRED` with the elapsed duration and stop time, awards no credit, and frees the slot for a new start.
+- Verification: `mvn clean test` passed **51 tests, 0 failures, 0 errors, 0 skipped**, including 18 focus-session tests. This verifies the backend behavior, not browser refresh or relogin. No application code changed in this test pass.
+
 ## Skills practiced
 
 - Java records, nullable wrapper types, UUID value equality, and exception classes.
