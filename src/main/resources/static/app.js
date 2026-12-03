@@ -1,7 +1,7 @@
 "use strict";
 
 const API = "/api/v1";
-const state = { me: null, paths: [], csrf: null, viewSequence: 0, skillView: "tree", graph: null };
+const state = { me: null, paths: [], csrf: null, viewSequence: 0, skillView: "tree", graph: null, focus: null, reviews: [], focusRefresh: 0 };
 const view = document.querySelector("#view");
 const modalRoot = document.querySelector("#modal-root");
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -46,6 +46,8 @@ async function api(endpoint, { method = "GET", body } = {}) {
 
 function showLogin() {
   state.graph?.destroy(); state.graph = null;
+  state.focus = null; state.reviews = []; state.focusRefresh++;
+  document.querySelector("#focus-root").replaceChildren();
   document.querySelector("#app").hidden = true;
   document.querySelector("#login").hidden = false;
   modalRoot.replaceChildren();
@@ -68,7 +70,7 @@ async function boot() {
     try { state.skillView = localStorage.getItem(`forewa:skill-view:${state.me.id}`) === "graph" ? "graph" : "tree"; }
     catch { state.skillView = "tree"; }
     showApp();
-    await route();
+    await Promise.all([route(), refreshFocus()]);
     if (!state.me.timezone) openTimezone(true);
   } catch (error) {
     if (error.status === 401 || error.status === 404) showLogin();
@@ -121,14 +123,17 @@ function pathCard(path, index) {
 }
 
 async function homePage() {
-  state.paths = await api("/paths");
+  const [paths, progress, history] = await Promise.all([api("/paths"), api("/progress/character"), api("/focus-sessions/recent-completed")]);
+  state.paths = paths;
+  state.focusHistory = history;
   const firstName = (state.me.displayName || "friend").split(" ")[0];
   const cards = state.paths.slice(0, 4).map(pathCard).join("");
   return `<span class="eyebrow"><span class="eyebrow-line"></span> THE JOURNEY CONTINUES</span>
     <section class="card hero"><h1>Make space for<br><span class="highlight">what you can become.</span></h1><p>Welcome back, ${esc(firstName)}. Each path begins with one meaningful step.</p><button class="button button-primary" type="button" data-action="new-path">＋ Create a path <span aria-hidden="true">↗</span></button></section>
-    <section class="stat-row" aria-label="Your progress"><div class="card stat-card"><span class="stat-icon">◇</span><div><strong>${state.paths.length}</strong><small>Paths started</small></div></div><div class="card stat-card"><span class="stat-icon">✦</span><div><strong>${state.paths.length ? "Keep going" : "Begin"}</strong><small>Your next step</small></div></div><div class="card stat-card"><span class="stat-icon">◷</span><div><strong>Today</strong><small>Is a fresh start</small></div></div></section>
+    <section class="stat-row" aria-label="Your progress"><div class="card stat-card"><span class="stat-icon">◇</span><div><strong>${state.paths.length}</strong><small>Paths started</small></div></div><div class="card stat-card"><span class="stat-icon">✦</span><div><strong>Level ${progress.level}</strong><small>${progress.xp.toLocaleString()} lifetime XP</small></div></div><div class="card stat-card"><span class="stat-icon">◷</span><div class="level-progress"><strong>${Math.floor(progress.progressPercentage)}%</strong><small>${progress.nextThreshold == null ? "Maximum level" : `${progress.xpNeededToNext.toLocaleString()} XP to next level`}</small><div class="progress-track" role="progressbar" aria-label="Progress to next level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(progress.progressPercentage)}"><span style="width:${Math.max(0, Math.min(100, progress.progressPercentage))}%"></span></div></div></div></section>
     <div class="section-heading"><div><span class="section-kicker">YOUR WORLD</span><h2>Paths to explore</h2></div>${link("#/paths", "View all ↗")}</div>
-    ${state.paths.length ? `<div class="path-grid">${cards}<button class="card path-card add-card" type="button" data-action="new-path"><span class="add-icon">＋</span><strong>New path</strong><span>Begin something meaningful</span></button></div>` : empty("✦", "Your journey starts here", "Create a path for a skill or direction you want to develop.", `<button class="button button-primary" type="button" data-action="new-path">Create your first path</button>`)}`;
+    ${state.paths.length ? `<div class="path-grid">${cards}<button class="card path-card add-card" type="button" data-action="new-path"><span class="add-icon">＋</span><strong>New path</strong><span>Begin something meaningful</span></button></div>` : empty("✦", "Your journey starts here", "Create a path for a skill or direction you want to develop.", `<button class="button button-primary" type="button" data-action="new-path">Create your first path</button>`)}
+    ${history.length ? `<section class="focus-history"><div class="section-heading"><div><span class="section-kicker">YOUR PRACTICE</span><h2>Recent focus</h2></div></div><div class="card focus-review">${history.map(item => `<div class="focus-review-item"><div><strong>${esc(item.skillName)}</strong><small>${esc(new Date(item.startedAt).toLocaleString())} · ${item.creditedMinutes} min · ${item.creditedMinutes} XP</small></div><button class="button button-ghost button-small" type="button" data-action="focus-edit" data-id="${esc(item.id)}">Edit session</button></div>`).join("")}</div></section>` : ""}`;
 }
 
 async function pathsPage() {
@@ -171,7 +176,7 @@ function goalCard(goal, kind) {
 }
 
 async function skillPage(skillId) {
-  const [skill, goals] = await Promise.all([api(`/skills/${urlId(skillId)}`), api(`/skills/${urlId(skillId)}/goals`)]);
+  const [skill, goals, progress] = await Promise.all([api(`/skills/${urlId(skillId)}`), api(`/skills/${urlId(skillId)}/goals`), api(`/skills/${urlId(skillId)}/progress`)]);
   const path = await api(`/paths/${urlId(skill.pathId)}`);
   state.skill = skill; state.goals = goals; state.path = path;
   const current = goals.find(goal => goal.status === "ACTIVE");
@@ -180,7 +185,7 @@ async function skillPage(skillId) {
   const isTrainable = skill.nodeType === "TRAINABLE";
   return `<div class="breadcrumb">${link("#/paths", "My paths")}<span>/</span>${link(`#/paths/${urlId(path.id)}`, path.name)}<span>/</span><strong>${esc(skill.name)}</strong></div><span class="eyebrow"><span class="eyebrow-line"></span> ${isTrainable ? "TRAINABLE SKILL" : "CATEGORY"}</span>
     <div class="page-header"><div><h1>${esc(skill.name)}<em>.</em></h1><p>${esc(skill.description || (isTrainable ? "Give this skill a clear destination." : "An organizing space for the skills below."))}</p></div><div class="header-actions"><button class="button button-ghost" type="button" data-action="edit-skill">Edit skill</button>${isTrainable ? `<button class="button button-primary" type="button" data-action="new-goal" data-status="${current ? "PLANNED" : "ACTIVE"}">＋ ${current ? "Plan next goal" : "Set a goal"}</button>` : `<button class="button button-primary" type="button" data-action="add-child" data-id="${esc(skill.id)}">＋ Add child</button>`}</div></div>
-    <div class="card skill-banner"><div><span class="eyebrow-small">${isTrainable ? "YOUR NEXT STEP" : "SKILL BRANCH"}</span><h2>${isTrainable ? current ? "Your destination is set." : "Where do you want to get?" : "Your skills live here."}</h2><p>${isTrainable ? current ? "Keep the goal in sight. Your practice will have a purpose." : "Choose one clear, verifiable outcome to work toward." : "Add categories or trainable skills under this branch to build your tree."}</p></div><span class="info-symbol" aria-hidden="true">✦</span></div>
+    <div class="card skill-banner"><div><span class="eyebrow-small">${isTrainable ? "YOUR NEXT STEP" : "SKILL BRANCH"}</span><h2>${isTrainable ? current ? "Your destination is set." : "Where do you want to get?" : "Your skills live here."}</h2><p>${isTrainable ? current ? "Keep the goal in sight. Your practice will have a purpose." : "Set a current goal before starting focus." : "Add categories or trainable skills under this branch to build your tree."}</p><p><strong>${progress.xp.toLocaleString()} XP</strong> · ${progress.xp.toLocaleString()} focused minutes${!isTrainable ? " across this branch" : ""}</p>${isTrainable && current ? `<button class="button button-primary button-small focus-start" type="button" data-action="focus-start" data-id="${esc(skill.id)}">◷ Start focus</button>` : ""}</div><span class="info-symbol" aria-hidden="true">✦</span></div>
     ${isTrainable ? `<div class="goal-grid"><section class="goal-section"><div class="section-heading"><div><span class="section-kicker">01 / IN FOCUS</span><h2>Current goal</h2></div></div>${current ? goalCard(current, "current") : empty("◎", "No current goal", "Set an outcome you can recognize when you reach it.", `<button class="button button-primary button-small" type="button" data-action="new-goal" data-status="ACTIVE">Set current goal</button>`)}</section>
     <section class="goal-section"><div class="section-heading"><div><span class="section-kicker">02 / UP NEXT</span><h2>Planned goals <span class="goal-count">${planned.length}</span></h2></div><button class="button-link" type="button" data-action="new-goal" data-status="PLANNED">＋ Add planned</button></div>${planned.length ? `<div class="goal-grid">${planned.map(goal => goalCard(goal, "planned")).join("")}</div>` : empty("◇", "Room to dream ahead", "Add a future goal while you work on the one in front of you.")}</section>
     <section class="goal-section"><div class="section-heading"><div><span class="section-kicker">03 / YOUR STORY</span><h2>Goal history <span class="goal-count">${history.length}</span></h2></div></div>${history.length ? `<div class="goal-grid">${history.map(goal => goalCard(goal, "history")).join("")}</div>` : empty("✧", "A story in the making", "Goals you achieve, replace, or leave behind will appear here.")}</section></div>` : `<div class="two-column"><section class="card panel"><div class="panel-head"><h2>Skills in this branch</h2></div><p class="panel-note">Return to the path to see the complete skill tree and add skills here.</p><a class="button button-secondary" style="margin-top:20px" href="#/paths/${urlId(path.id)}">Open skill tree ↗</a></section></div>`}
@@ -199,8 +204,9 @@ function openModal(title, subtitle, content, onSubmit, buttonText = "Save") {
     const submit = form.querySelector('[type="submit"]'); submit.disabled = true;
     document.querySelector("#form-error").hidden = true;
     try {
-      await onSubmit(new FormData(form));
+      const afterClose = await onSubmit(new FormData(form));
       closeModal();
+      if (typeof afterClose === "function") afterClose();
     } catch (error) {
       const errorBox = document.querySelector("#form-error");
       if (errorBox) { errorBox.textContent = error.message; errorBox.hidden = false; }
@@ -271,6 +277,93 @@ function openGoalForm(skill, goal = null, status = "PLANNED") {
     }, goal ? "Save changes" : "Create goal");
 }
 
+const elapsedSeconds = startedAt => Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
+const durationLabel = seconds => {
+  const value = Math.max(0, Math.floor(seconds || 0));
+  return [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, "0")).join(":");
+};
+
+async function refreshFocus() {
+  if (!state.me) return;
+  const sequence = ++state.focusRefresh;
+  const current = await api("/focus-sessions/current");
+  const reviews = await api("/focus-sessions/review-required");
+  if (sequence !== state.focusRefresh || !state.me) return;
+  state.focus = current?.status === "ACTIVE" ? current : null;
+  state.reviews = reviews;
+  renderFocus();
+}
+
+function renderFocus() {
+  const root = document.querySelector("#focus-root");
+  const session = state.focus;
+  root.innerHTML = `${session ? `<section class="card focus-running" aria-label="Current focus session"><div class="focus-info"><span class="eyebrow-small">◷ FOCUS IN PROGRESS</span><strong>${esc(session.skillName)}</strong><small>${esc(session.goalSummary?.title || "Your focus session")}</small></div><div class="focus-clock" id="focus-clock">${durationLabel(elapsedSeconds(session.startedAt))}</div><div class="focus-actions"><button class="button button-primary button-small" type="button" data-action="focus-finish">Finish</button><button class="button button-ghost button-small" type="button" data-action="focus-discard" data-id="${esc(session.id)}">Discard</button></div></section>` : ""}
+    ${state.reviews.length ? `<section class="card focus-review"><div class="focus-review-heading"><span class="eyebrow-small">✦ NEEDS YOUR REVIEW</span><p>These sessions won't block a new focus. Add your actual time or discard them.</p></div><div class="focus-review-list">${state.reviews.map(item => `<div class="focus-review-item"><div><strong>${esc(item.skillName)}</strong><small>Started ${esc(new Date(item.startedAt).toLocaleString())} · elapsed ${durationLabel(item.rawElapsedSeconds)}</small></div><div class="focus-actions"><button class="button button-secondary button-small" type="button" data-action="focus-review" data-id="${esc(item.id)}">Review</button><button class="button button-ghost button-small" type="button" data-action="focus-discard" data-id="${esc(item.id)}">Discard</button></div></div>`).join("")}</div></section>` : ""}`;
+  root.hidden = !session && !state.reviews.length;
+}
+
+async function refreshAfterFocus() {
+  await Promise.all([refreshFocus(), route()]);
+}
+
+function finishFocusUpdate(result) {
+  refreshAfterFocus().catch(() => notify("Session saved, but the display could not refresh. Reload to update it.", "error"));
+  if (result.status === "REVIEW_REQUIRED") {
+    notify("This session needs your review before credit.");
+  } else {
+    showFocusResult(result).catch(() => notify("Session saved, but progress could not load. Reload to see it.", "error"));
+  }
+}
+
+function focusDuration(form) {
+  const value = form.get("confirmedSeconds");
+  if (value === "" || !/^\d+$/.test(value) || Number(value) > 36000) throw new Error("Enter a whole number from 0 to 36,000 seconds.");
+  return Number(value);
+}
+
+async function showFocusResult(result) {
+  const [skill, character] = await Promise.all([api(`/skills/${urlId(result.skillId)}/progress`), api("/progress/character")]);
+  openModal("A step forward", "Your focus has been saved.",
+    `<div class="focus-result"><div><small>FOCUSED</small><strong>${result.creditedMinutes} min</strong></div><div><small>XP GAINED</small><strong>+${result.creditedMinutes} XP</strong></div><div><small>SKILL XP</small><strong>${skill.xp.toLocaleString()}</strong></div><div><small>CHARACTER</small><strong>Level ${character.level} · ${character.xp.toLocaleString()} XP</strong></div></div><div class="progress-track" role="progressbar" aria-label="Progress to next level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(character.progressPercentage)}"><span style="width:${Math.max(0, Math.min(100, character.progressPercentage))}%"></span></div><p class="focus-result-note">${character.nextThreshold == null ? "Maximum level reached" : `${character.xpNeededToNext.toLocaleString()} XP to the next level`}</p>`,
+    async () => {}, "Done");
+}
+
+function openFinish(session) {
+  const raw = elapsedSeconds(session.startedAt);
+  openModal("Finish your focus", `Elapsed so far: ${durationLabel(raw)}. Adjust the actual time if you need to.`,
+    field("confirmedSeconds", "Actual focused time · seconds", { kind: "number", step: "1", value: String(Math.min(raw, 36000)), required: true, hint: "From 0 to 36,000 seconds (10 hours)." }) +
+    field("note", "Note · optional", { kind: "textarea", value: session.note || "", placeholder: "What did you work on?" }),
+    async form => {
+      const actual = focusDuration(form);
+      const body = { note: form.get("note").trim() };
+      if (actual !== Math.min(raw, 36000)) body.confirmedSeconds = actual;
+      const result = await api(`/focus-sessions/${urlId(session.id)}/finish`, { method: "POST", body });
+      return () => finishFocusUpdate(result);
+    }, "Finish focus");
+}
+
+function openReview(session) {
+  openModal("Review your session", `Started ${new Date(session.startedAt).toLocaleString()} · elapsed ${durationLabel(session.rawElapsedSeconds)}. Enter the time you actually focused.`,
+    field("confirmedSeconds", "Actual focused time · seconds", { kind: "number", step: "1", required: true, hint: "From 0 to 36,000 seconds (10 hours)." }) +
+    field("correctionNote", "Correction note · optional", { kind: "textarea", placeholder: "e.g. Forgot to stop the timer" }),
+    async form => {
+      const result = await api(`/focus-sessions/${urlId(session.id)}/review`, { method: "POST", body: { confirmedSeconds: focusDuration(form), correctionNote: form.get("correctionNote").trim() || null } });
+      return () => finishFocusUpdate(result);
+    }, "Save focused time");
+}
+
+function openFocusEdit(session) {
+  openModal("Edit your session", "Correct your actual focused time or update your notes.",
+    field("confirmedSeconds", "Actual focused time · seconds", { kind: "number", step: "1", value: String(session.confirmedSeconds ?? 0), required: true, hint: "From 0 to 36,000 seconds (10 hours)." }) +
+    field("note", "Note · optional", { kind: "textarea", value: session.note || "" }) +
+    field("correctionNote", "Correction note · optional", { kind: "textarea", value: session.correctionNote || "" }),
+    async form => {
+      await api(`/focus-sessions/${urlId(session.id)}`, { method: "PATCH", body: { confirmedSeconds: focusDuration(form), note: form.get("note").trim() || null, correctionNote: form.get("correctionNote").trim() || null } });
+      await route();
+      notify("Focus session updated.");
+    }, "Save changes");
+}
+
 function openTimezone(firstVisit = false) {
   const detected = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   openModal(firstVisit ? "Where are you growing from?" : "Your account", firstVisit ? "Confirm your timezone so your dates and future progress make sense." : "Your account settings and local timezone.",
@@ -305,6 +398,39 @@ async function action(event) {
   try {
     switch (trigger.dataset.action) {
       case "retry": return boot();
+      case "focus-start": {
+        trigger.disabled = true;
+        try {
+          await api("/focus-sessions", { method: "POST", body: { skillId: id } });
+          notify("Focus started. Your timer is saved.");
+          await refreshFocus().catch(() => notify("Focus started, but the timer could not refresh. Reload to see it.", "error"));
+        } catch (error) {
+          if (error.code === "FOCUS_ALREADY_ACTIVE") await refreshFocus().catch(() => {});
+          throw error;
+        } finally { if (trigger.isConnected) trigger.disabled = false; }
+        return;
+      }
+      case "focus-finish": if (state.focus) return openFinish(state.focus); return;
+      case "focus-review": {
+        const session = state.reviews.find(item => item.id === id);
+        if (session) return openReview(session);
+        return;
+      }
+      case "focus-edit": {
+        const session = state.focusHistory?.find(item => item.id === id);
+        if (session) return openFocusEdit(session);
+        return;
+      }
+      case "focus-discard": {
+        if (!confirm("Discard this focus session? It won't receive XP.")) return;
+        trigger.disabled = true;
+        try {
+          await api(`/focus-sessions/${urlId(id)}/discard`, { method: "POST" });
+          await refreshAfterFocus();
+          notify("Focus session discarded.");
+        } finally { if (trigger.isConnected) trigger.disabled = false; }
+        return;
+      }
       case "graph-zoom-in": return state.graph?.zoom(1.25);
       case "graph-zoom-out": return state.graph?.zoom(0.8);
       case "graph-fit": return state.graph?.fit();
@@ -342,4 +468,17 @@ document.querySelector("#top-profile").addEventListener("click", () => openTimez
 modalRoot.addEventListener("click", event => { if (event.target === modalRoot.firstElementChild || event.target.closest("[data-close]")) closeModal(); });
 document.addEventListener("keydown", event => { if (event.key === "Escape" && modalRoot.firstElementChild) closeModal(); });
 window.addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state.me) refreshFocus().catch(error => notify(error.message, "error"));
+});
+setInterval(() => {
+  if (!state.focus || !state.me) return;
+  const elapsed = elapsedSeconds(state.focus.startedAt);
+  const clock = document.querySelector("#focus-clock");
+  if (clock) clock.textContent = durationLabel(elapsed);
+  if (elapsed > 36000 && !state.focus.normalizing) {
+    state.focus.normalizing = true;
+    refreshFocus().catch(error => { if (state.focus) state.focus.normalizing = false; notify(error.message, "error"); });
+  }
+}, 1000);
 boot();

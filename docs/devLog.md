@@ -188,6 +188,59 @@ This log records the developer's work and learning for career reflection. It dis
 - Added repeated current-session reads and deterministic ten-hour boundary checks. Exactly ten hours stays `ACTIVE`; one second later, GET persists `REVIEW_REQUIRED` with the elapsed duration and stop time, awards no credit, and frees the slot for a new start.
 - Verification: `mvn clean test` passed **51 tests, 0 failures, 0 errors, 0 skipped**, including 18 focus-session tests. This verifies the backend behavior, not browser refresh or relogin. No application code changed in this test pass.
 
+## Sprint 2 Checkpoint 4 — write-lock guidance — 2026-11-30
+
+- The developer asked how to load a focus session with a write lock. The assistant explained how an owner-scoped Spring Data JPA lookup with `PESSIMISTIC_WRITE` lets the finish transaction check status after acquiring the lock, so a duplicate finish can return the existing result instead of crediting twice. Guidance only; no application changes or tests run.
+
+## Sprint 2 through Checkpoint 5 — assistant review — 2026-12-01
+
+- Reviewed the developer's in-progress Finish endpoint and the earlier focus flows against the Sprint 2 checkpoint requirements. The owner-scoped pessimistic write lookup is present, but stale finishes are overwritten as COMPLETED, normal finishes omit duration/correction/note fields, zero seconds is rejected, and the endpoint returns no result. Existing REVIEW_REQUIRED finishes return silently; review and discard endpoints are not implemented.
+- Current-session GET reports an active-goal error when no active session exists and assumes the skill still has an active goal. Concurrent normalization with Finish is not covered; GET uses a detached entity and has no shared row-lock transaction.
+- Verification: `mvn -Dtest=FocusSessionPersistenceTest test` passed **18 tests**. These tests cover persistence, start and current-session happy/boundary paths, but do not exercise Finish, review, discard, or transition concurrency. No application changes made in this review.
+
+## Sprint 2 lifecycle fixes — assistant implementation — 2026-12-01
+
+- At the developer's request, the assistant implemented the reviewed backend work through Checkpoint 5: locked, owner-scoped finish/review/discard transitions; persisted duration and correction details; inclusive duration validation; idempotent finish responses; and stable focus errors. Over-ten-hour finishes now remain REVIEW_REQUIRED without credit.
+- Current-session GET returns 204 when empty and tolerates a closed active goal; stale normalization now uses the same row-lock strategy as lifecycle transitions. A review session does not block a new start. The response exposes session credit; derived skill/character progression and UI workflows are later sprint work.
+- Added PostgreSQL-backed MockMvc tests for duration boundaries, review and discard, ownership, idempotency, and concurrent finish and stale-read transitions. `mvn clean test` passed **69 tests, 0 failures, 0 errors, 0 skipped**. Browser workflows were not verified.
+
+## Sprint 2 Checkpoint 6 — assistant implementation — 2026-12-01
+
+- At the developer's request to continue, the assistant added owner-scoped, row-locked PATCH for completed sessions. Supplied durations are validated and recalculate credited minutes; omitted fields stay unchanged, explicit null clears notes, and explicit null duration is rejected. Unsupported fields are rejected, and other session states cannot be patched.
+- Added PostgreSQL-backed MockMvc coverage for note edits, duration increases/decreases/zero, invalid or forbidden fields, non-completed states, ownership, and immutable snapshots. `mvn clean test` passed **72 tests, 0 failures, 0 errors, 0 skipped**. Derived progression APIs and browser workflows remain later sprint work.
+
+## Sprint 2 Checkpoint 7 — assistant implementation — 2026-12-01
+
+- At the developer's request to continue, the assistant added owner-scoped character, skill/category, and path XP endpoints. Totals are derived from completed sessions' credited minutes, including archived skills' historical credit; category aggregation traverses descendants without adding XP to the character total. No XP balances were introduced.
+- PostgreSQL-backed MockMvc tests cover status filtering, nested category aggregation, corrections, archived skills, empty totals, authentication and cross-user isolation. `mvn clean test` passed **74 tests, 0 failures, 0 errors, 0 skipped**. Character level calculation and UI remain later checkpoints.
+
+## Sprint 2 Checkpoint 8 — assistant implementation — 2026-12-01
+
+- At the developer's request to continue, the assistant added the pure character-level calculator using the documented exponential thresholds. Character progression now includes level, thresholds, XP within the current level, XP remaining, and percentage, while retaining lifetime XP. At level 100, the next threshold is null, remaining/within-level XP are zero, and progress is 100%.
+- Tests check all documented fixed thresholds, both sides of every level boundary, progress arithmetic, invalid inputs, the maximum-level cap and XP above it, plus the authenticated progression API. `mvn clean test` passed **87 tests, 0 failures, 0 errors, 0 skipped**. The Sprint 2 UI workflow remains to be implemented and verified.
+
+## Sprint 2 Checkpoint 9 — assistant implementation — 2026-12-01
+
+- At the developer's request to continue in the existing visual style, the assistant extended the existing dark card-based UI with Start Focus, a persistent running timer, Finish/Discard, review of stale sessions, completion/progress details, and recent completed-session correction. The overview shows character level, XP and progress; skill detail shows focused minutes and XP. Existing navigation, palette and modal patterns were retained.
+- Added owner-scoped endpoints for unresolved review sessions and the 20 most recent completed sessions so review and correction remain available after reload. PostgreSQL-backed MockMvc tests verify ownership and persisted list contents; Node tests cover focus surface rendering/escaping, review refresh ordering and duration validation.
+- Verification: `mvn clean test` **89 passed, 0 failures, 0 errors, 0 skipped**; `node --test src/test/js/focus-ui.test.cjs src/test/js/skill-graph.test.cjs` **4 passed**; `node --check src/main/resources/static/app.js` passed. No browser visual walkthrough or full normal-UI sprint exit test was performed; these remain open.
+
+## Sprint 2 Checkpoint 10 — assistant cleanup — 2026-12-01
+
+- Reviewed focus error mappings, owner-scoped lookups, row-locked transitions, derived XP and snapshot/PATCH rules against the checkpoint. The assistant fixed the focus UI's post-save flow so a failed refresh does not leave a successful review appearing unsaved; duplicate-start conflicts now refresh the displayed active timer.
+- Added an HTTP assertion for discarded-session error codes, a concurrent correction test, and a JavaScript regression test for successful review followed by refresh failure. `mvn clean test` passed **90 tests, 0 failures, 0 errors, 0 skipped**; the two Node test files passed **5 tests**; `node --check src/main/resources/static/app.js` passed.
+- Automated verification does not complete the sprint exit gate: the full normal-UI walkthrough, including browser/relogin persistence, second-tab behavior, correction and stale-session recovery, still needs a real browser run.
+
+## Sprint 2 exit-gate progress — assistant browser check — 2026-12-01
+
+- Reviewed the Sprint 2 exit scenario and ran a headless Chromium walkthrough of the served UI using an isolated simulated API. It exercised starting a timer, reload persistence, finishing with 5 minutes, correcting to 3 minutes, reviewing a stale session for 90 minutes while another session is active, and discarding the active session. The simulated service held all test data in memory and did not write to the developer's account.
+- The browser check passed and no application code changed. It verifies UI interactions against simulated responses, not Google login, actual server persistence or a live second-tab race. The prior PostgreSQL/MockMvc suite covers corresponding backend scenarios separately. The complete real-user normal-UI exit walkthrough remains open; do not mark Sprint 2 passed on this check alone.
+
+## Sprint 2 real-service exit confirmation — 2026-12-02
+
+- The developer confirmed the requested real-service checks passed: sign-out/sign-in persistence of history, XP and level; second-tab active-session protection; a five-to-three-minute correction reflected in XP; stale-session recovery while allowing another start; and second-user session/XP isolation. This is developer-reported verification, not an assistant-run real-browser test.
+- Combined with the previously recorded PostgreSQL concurrency/XP tests and simulated-API browser walkthrough, the developer accepted the Sprint 2 exit gate. The precise 14-step script was not individually reported line by line. The implementation plan's next epic is Epic 4, Reward Economy; no Sprint 3 document has been created yet.
+
 ## Skills practiced
 
 - Java records, nullable wrapper types, UUID value equality, and exception classes.

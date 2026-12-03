@@ -59,6 +59,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oidcLogin;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -239,8 +240,9 @@ class FocusSessionPersistenceTest {
     void startRejectsAnArchivedSkillEvenWithAnActiveGoal() throws Exception {
         Fixture fixture = fixture();
         addActiveGoal(fixture);
-        fixture.skill().setArchivedAt(Instant.now());
-        skills.save(fixture.skill());
+        SkillNode archived = skills.findById(fixture.skill().getId()).orElseThrow();
+        archived.setArchivedAt(Instant.now());
+        skills.save(archived);
 
         start(fixture).andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
@@ -391,6 +393,407 @@ class FocusSessionPersistenceTest {
     }
 
     @Test
+    void currentWithoutSessionIsNoContentAndClosedGoalDoesNotBreakTimer() throws Exception {
+        Fixture fixture = fixture();
+        current(fixture).andExpect(status().isNoContent());
+        SkillGoal goal = addActiveGoal(fixture);
+        start(fixture).andExpect(status().isOk());
+        goal.setStatus(GoalStatus.ABANDONED);
+        goals.save(goal);
+        current(fixture).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ACTIVE"))
+                .andExpect(jsonPath("$.goalSummary").doesNotExist());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 59, 60, 119, 120, 36000})
+    void finishPersistsCorrectedDurationAtBoundaries(int seconds) throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(125));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, id, "finish", "{\"confirmedSeconds\":" + seconds + ",\"note\":\"Finished\"}")
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"))
+                    .andExpect(jsonPath("$.rawElapsedSeconds").value(125))
+                    .andExpect(jsonPath("$.confirmedSeconds").value(seconds))
+                    .andExpect(jsonPath("$.creditedMinutes").value(seconds / 60))
+                    .andExpect(jsonPath("$.corrected").value(true))
+                    .andExpect(jsonPath("$.note").value("Finished"));
+        }
+        FocusSession saved = sessions.findById(id).orElseThrow();
+        assertThat(saved.getConfirmedSeconds()).isEqualTo(seconds);
+        assertThat(saved.getRawElapsedSeconds()).isEqualTo(125);
+        assertThat(saved.getCreditedMinutes()).isEqualTo(seconds / 60);
+        assertThat(saved.getStoppedAt()).isEqualTo(FIXED_NOW);
+    }
+
+    @Test
+    void defaultFinishIsIdempotentAndKeepsOriginalResult() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(119));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, id, "finish", "{}").andExpect(status().isOk())
+                    .andExpect(jsonPath("$.confirmedSeconds").value(119))
+                    .andExpect(jsonPath("$.creditedMinutes").value(1))
+                    .andExpect(jsonPath("$.corrected").value(false));
+            action(fixture, id, "finish", "{\"confirmedSeconds\":36000,\"note\":\"ignored\"}")
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedSeconds").value(119))
+                    .andExpect(jsonPath("$.creditedMinutes").value(1));
+        }
+    }
+
+    @Test
+    void finishAtExactlyTenHoursCompletesNormally() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(36000));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, id, "finish", "{}").andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("COMPLETED"))
+                    .andExpect(jsonPath("$.confirmedSeconds").value(36000))
+                    .andExpect(jsonPath("$.creditedMinutes").value(600));
+        }
+    }
+
+    @Test
+    void reviewAcceptsZeroSeconds() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, Instant.now().minusSeconds(36001));
+        action(fixture, id, "review", "{\"confirmedSeconds\":0}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andExpect(jsonPath("$.creditedMinutes").value(0))
+                .andExpect(jsonPath("$.corrected").value(true));
+        assertThat(sessions.findById(id).orElseThrow().getConfirmedSeconds()).isZero();
+    }
+
+    @Test
+    void staleFinishRequiresReviewThenReviewCompletesWithoutBlockingAnotherStart() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(36001));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, id, "finish", "{}").andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("REVIEW_REQUIRED"))
+                    .andExpect(jsonPath("$.rawElapsedSeconds").value(36001))
+                    .andExpect(jsonPath("$.creditedMinutes").value(0));
+        }
+        action(fixture, id, "finish", "{}").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("FOCUS_REVIEW_REQUIRED"));
+        start(fixture).andExpect(status().isOk());
+        action(fixture, id, "review", "{\"confirmedSeconds\":36000,\"correctionNote\":\"Forgot\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andExpect(jsonPath("$.creditedMinutes").value(600))
+                .andExpect(jsonPath("$.corrected").value(true))
+                .andExpect(jsonPath("$.correctionNote").value("Forgot"));
+        FocusSession saved = sessions.findById(id).orElseThrow();
+        assertThat(saved.getConfirmedSeconds()).isEqualTo(36000);
+        assertThat(saved.getStoppedAt()).isEqualTo(FIXED_NOW);
+        assertThat(activeCount(fixture.user())).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 36001})
+    void invalidDurationsLeaveFinishAndReviewUnchanged(int seconds) throws Exception {
+        Fixture fixture = fixture();
+        UUID active = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(10));
+        UUID review = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, Instant.now().minusSeconds(36001));
+        String body = "{\"confirmedSeconds\":" + seconds + "}";
+        for (String operation : List.of("finish", "review")) {
+            UUID id = operation.equals("finish") ? active : review;
+            action(fixture, id, operation, body).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_FOCUS_DURATION"));
+        }
+        action(fixture, review, "review", "{}").andExpect(status().isBadRequest());
+        assertThat(sessions.findById(active).orElseThrow().getStatus()).isEqualTo(FocusSessionStatus.ACTIVE);
+        assertThat(sessions.findById(review).orElseThrow().getStatus()).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ACTIVE", "REVIEW_REQUIRED"})
+    void discardAllowedStatesWithoutCredit(String state) throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.valueOf(state), Instant.now().minusSeconds(120));
+        if (state.equals("REVIEW_REQUIRED")) {
+            FocusSession session = sessions.findById(id).orElseThrow();
+            session.setStoppedAt(Instant.now());
+            session.setRawElapsedSeconds(120);
+            sessions.save(session);
+        }
+        action(fixture, id, "discard", null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DISCARDED"))
+                .andExpect(jsonPath("$.creditedMinutes").value(0));
+        FocusSession saved = sessions.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(FocusSessionStatus.DISCARDED);
+        assertThat(saved.getStoppedAt()).isNotNull();
+        assertThat(saved.getConfirmedSeconds()).isNull();
+        action(fixture, id, "finish", "{}").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("FOCUS_NOT_ACTIVE"));
+        action(fixture, id, "discard", null).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_FOCUS_TRANSITION"));
+    }
+
+    @Test
+    void lifecycleOperationsEnforceOwnershipAndTransitions() throws Exception {
+        Fixture owner = fixture();
+        Fixture other = fixture();
+        UUID id = persist(owner, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(10));
+        for (String operation : List.of("finish", "review", "discard")) {
+            action(other, id, operation, operation.equals("discard") ? null : "{\"confirmedSeconds\":60}")
+                    .andExpect(status().isNotFound());
+        }
+        action(owner, id, "review", "{\"confirmedSeconds\":60}").andExpect(status().isConflict());
+        action(owner, id, "finish", "{}").andExpect(status().isOk());
+        action(owner, id, "discard", null).andExpect(status().isConflict());
+        action(owner, id, "review", "{\"confirmedSeconds\":60}").andExpect(status().isConflict());
+    }
+
+    @Test
+    void concurrentCorrectionsSerializeAndKeepDurationAndCreditConsistent() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":120}").andExpect(status().isOk());
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> { barrier.await(); return modify(fixture, id, "{\"confirmedSeconds\":60}"); });
+            var second = executor.submit(() -> { barrier.await(); return modify(fixture, id, "{\"confirmedSeconds\":180}"); });
+            first.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            second.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            FocusSession saved = sessions.findById(id).orElseThrow();
+            assertThat(saved.getConfirmedSeconds()).isIn(60, 180);
+            assertThat(saved.getCreditedMinutes()).isEqualTo(saved.getConfirmedSeconds() / 60);
+            assertThat(saved.isCorrected()).isTrue();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentFinishesReturnTheSamePersistedResult() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var first = executor.submit(() -> { barrier.await(); return action(fixture, id, "finish", "{\"confirmedSeconds\":60}"); });
+            var second = executor.submit(() -> { barrier.await(); return action(fixture, id, "finish", "{\"confirmedSeconds\":120}"); });
+            var one = first.get(20, TimeUnit.SECONDS).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            var two = second.get(20, TimeUnit.SECONDS).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(one).isEqualTo(two);
+            FocusSession saved = sessions.findById(id).orElseThrow();
+            assertThat(saved.getStatus()).isEqualTo(FocusSessionStatus.COMPLETED);
+            assertThat(saved.getCreditedMinutes()).isIn(1, 2);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentStaleReadAndFinishKeepOneReviewState() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(36060));
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var read = executor.submit(() -> { barrier.await(); return current(fixture); });
+            var finish = executor.submit(() -> { barrier.await(); return action(fixture, id, "finish", "{}"); });
+            int readStatus = read.get(20, TimeUnit.SECONDS).andReturn().getResponse().getStatus();
+            int finishStatus = finish.get(20, TimeUnit.SECONDS).andReturn().getResponse().getStatus();
+            assertThat(readStatus).isIn(200, 204);
+            assertThat(finishStatus).isIn(200, 409);
+            FocusSession saved = sessions.findById(id).orElseThrow();
+            assertThat(saved.getStatus()).isEqualTo(FocusSessionStatus.REVIEW_REQUIRED);
+            assertThat(saved.getRawElapsedSeconds()).isGreaterThanOrEqualTo(36060);
+            assertThat(saved.getCreditedMinutes()).isZero();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void completedSessionPatchPreservesOmittedValuesAndRecalculatesCredit() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":120,\"note\":\"Original\"}")
+                .andExpect(status().isOk());
+        FocusSession before = sessions.findById(id).orElseThrow();
+
+        modify(fixture, id, "{\"note\":\"Updated\"}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.confirmedSeconds").value(120))
+                .andExpect(jsonPath("$.creditedMinutes").value(2))
+                .andExpect(jsonPath("$.note").value("Updated"));
+        modify(fixture, id, "{\"confirmedSeconds\":359,\"correctionNote\":\"Longer\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.creditedMinutes").value(5))
+                .andExpect(jsonPath("$.corrected").value(true));
+        modify(fixture, id, "{\"confirmedSeconds\":59}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.creditedMinutes").value(0))
+                .andExpect(jsonPath("$.correctionNote").value("Longer"));
+        modify(fixture, id, "{\"confirmedSeconds\":0,\"note\":null}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedSeconds").value(0))
+                .andExpect(jsonPath("$.note").doesNotExist());
+
+        FocusSession after = sessions.findById(id).orElseThrow();
+        assertThat(after.getStartedAt()).isEqualTo(before.getStartedAt());
+        assertThat(after.getStoppedAt()).isEqualTo(before.getStoppedAt());
+        assertThat(after.getRawElapsedSeconds()).isEqualTo(before.getRawElapsedSeconds());
+        assertThat(after.getRewardLocalDate()).isEqualTo(before.getRewardLocalDate());
+        assertThat(after.getTimezoneSnapshot()).isEqualTo(before.getTimezoneSnapshot());
+        assertThat(after.isRewardEligibleSnapshot()).isEqualTo(before.isRewardEligibleSnapshot());
+        assertThat(after.getCorrectionNote()).isEqualTo("Longer");
+    }
+
+    @Test
+    void patchRejectsInvalidOrForbiddenFieldsWithoutMutatingSession() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":120,\"note\":\"Original\"}")
+                .andExpect(status().isOk());
+        for (String body : List.of("{\"confirmedSeconds\":-1}", "{\"confirmedSeconds\":36001}",
+                "{\"confirmedSeconds\":null}", "{\"status\":\"ACTIVE\",\"note\":\"Changed\"}")) {
+            modify(fixture, id, body).andExpect(status().isBadRequest());
+        }
+        FocusSession saved = sessions.findById(id).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(FocusSessionStatus.COMPLETED);
+        assertThat(saved.getConfirmedSeconds()).isEqualTo(120);
+        assertThat(saved.getNote()).isEqualTo("Original");
+    }
+
+    @Test
+    void patchRequiresOwnerAndCompletedState() throws Exception {
+        Fixture fixture = fixture();
+        Fixture other = fixture();
+        for (FocusSessionStatus state : List.of(FocusSessionStatus.ACTIVE, FocusSessionStatus.REVIEW_REQUIRED,
+                FocusSessionStatus.DISCARDED)) {
+            UUID id = persist(fixture, state, Instant.now().minusSeconds(120));
+            modify(fixture, id, "{\"confirmedSeconds\":60}").andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("INVALID_FOCUS_TRANSITION"));
+            assertThat(sessions.findById(id).orElseThrow().getStatus()).isEqualTo(state);
+        }
+        UUID completed = persist(fixture, FocusSessionStatus.COMPLETED, Instant.now().minusSeconds(120));
+        modify(other, completed, "{\"confirmedSeconds\":60}").andExpect(status().isNotFound());
+    }
+
+    @Test
+    void progressDerivesOnlyCompletedCreditAndTracksCorrectionsAcrossHierarchy() throws Exception {
+        Fixture fixture = fixture();
+        SkillNode category = new SkillNode();
+        category.setPath(fixture.skill().getPath());
+        category.setName("Category");
+        category.setNodeType(NodeType.CATEGORY);
+        category = skills.save(category);
+        SkillNode nested = new SkillNode();
+        nested.setPath(fixture.skill().getPath());
+        nested.setParent(category);
+        nested.setName("Nested category");
+        nested.setNodeType(NodeType.CATEGORY);
+        nested = skills.save(nested);
+        fixture.skill().setParent(nested);
+        skills.save(fixture.skill());
+        SkillNode secondSkill = new SkillNode();
+        secondSkill.setPath(fixture.skill().getPath());
+        secondSkill.setParent(category);
+        secondSkill.setName("Second");
+        secondSkill.setNodeType(NodeType.TRAINABLE);
+        secondSkill = skills.save(secondSkill);
+        Fixture second = new Fixture(fixture.user(), secondSkill);
+
+        UUID completed = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, completed, "finish", "{\"confirmedSeconds\":120}").andExpect(status().isOk());
+        UUID completedSecond = persist(second, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(180));
+        action(second, completedSecond, "finish", "{\"confirmedSeconds\":180}").andExpect(status().isOk());
+        // Even malformed historic data with nonzero credit in non-completed states must not contribute.
+        for (FocusSessionStatus state : List.of(FocusSessionStatus.ACTIVE, FocusSessionStatus.REVIEW_REQUIRED, FocusSessionStatus.DISCARDED)) {
+            UUID id = persist(fixture, state, Instant.now().minusSeconds(120));
+            FocusSession session = sessions.findById(id).orElseThrow();
+            session.setCreditedMinutes(99);
+            sessions.save(session);
+        }
+
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(5));
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.level").value(1))
+                .andExpect(jsonPath("$.currentThreshold").value(0))
+                .andExpect(jsonPath("$.nextThreshold").value(219))
+                .andExpect(jsonPath("$.xpIntoLevel").value(5))
+                .andExpect(jsonPath("$.xpNeededToNext").value(214));
+        progress(fixture, "/skills/" + fixture.skill().getId() + "/progress").andExpect(jsonPath("$.xp").value(2));
+        progress(fixture, "/skills/" + secondSkill.getId() + "/progress").andExpect(jsonPath("$.xp").value(3));
+        progress(fixture, "/skills/" + nested.getId() + "/progress").andExpect(jsonPath("$.xp").value(2));
+        progress(fixture, "/skills/" + category.getId() + "/progress").andExpect(jsonPath("$.xp").value(5));
+        progress(fixture, "/paths/" + fixture.skill().getPath().getId() + "/progress").andExpect(jsonPath("$.xp").value(5));
+
+        modify(fixture, completed, "{\"confirmedSeconds\":0}").andExpect(status().isOk());
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(3));
+        progress(fixture, "/skills/" + category.getId() + "/progress").andExpect(jsonPath("$.xp").value(3));
+        SkillNode archived = skills.findById(fixture.skill().getId()).orElseThrow();
+        archived.setArchivedAt(Instant.now());
+        skills.save(archived);
+        progress(fixture, "/skills/" + fixture.skill().getId() + "/progress").andExpect(jsonPath("$.xp").value(0));
+        progress(fixture, "/paths/" + fixture.skill().getPath().getId() + "/progress").andExpect(jsonPath("$.xp").value(3));
+        secondSkill.setArchivedAt(Instant.now());
+        skills.save(secondSkill);
+        progress(fixture, "/skills/" + secondSkill.getId() + "/progress").andExpect(jsonPath("$.xp").value(3));
+        progress(fixture, "/skills/" + category.getId() + "/progress").andExpect(jsonPath("$.xp").value(3));
+    }
+
+    @Test
+    void progressIsPrivateAndEmptyTotalsAreZero() throws Exception {
+        Fixture owner = fixture();
+        Fixture other = fixture();
+        UUID completed = persist(owner, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(owner, completed, "finish", "{\"confirmedSeconds\":120}").andExpect(status().isOk());
+        progress(other, "/progress/character").andExpect(jsonPath("$.xp").value(0));
+        progress(owner, "/skills/" + owner.skill().getId() + "/progress").andExpect(jsonPath("$.xp").value(2));
+        progress(other, "/skills/" + other.skill().getId() + "/progress").andExpect(jsonPath("$.xp").value(0));
+        mvc.perform(get("/api/v1/skills/{id}/progress", owner.skill().getId()).with(loginAs(other.user())))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/v1/paths/{id}/progress", owner.skill().getPath().getId()).with(loginAs(other.user())))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/v1/progress/character")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void reviewListSurvivesReloadAndIsScopedToCurrentUser() throws Exception {
+        Fixture owner = fixture();
+        Fixture other = fixture();
+        UUID review = persist(owner, FocusSessionStatus.REVIEW_REQUIRED, Instant.now().minusSeconds(36001));
+        FocusSession session = sessions.findById(review).orElseThrow();
+        session.setRawElapsedSeconds(36001);
+        sessions.save(session);
+        persist(other, FocusSessionStatus.REVIEW_REQUIRED, Instant.now().minusSeconds(36002));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mvc.perform(get("/api/v1/focus-sessions/review-required").with(loginAs(owner.user())))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                    .andExpect(jsonPath("$[0].id").value(review.toString()))
+                    .andExpect(jsonPath("$[0].skillName").value(owner.skill().getName()))
+                    .andExpect(jsonPath("$[0].rawElapsedSeconds").value(36001));
+        }
+        action(owner, review, "review", "{\"confirmedSeconds\":60}").andExpect(status().isOk());
+        mvc.perform(get("/api/v1/focus-sessions/review-required").with(loginAs(owner.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/v1/focus-sessions/review-required")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void recentCompletedHistoryIsOwnerScopedAndReflectsCorrections() throws Exception {
+        Fixture owner = fixture();
+        Fixture other = fixture();
+        UUID id = persist(owner, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(owner, id, "finish", "{\"confirmedSeconds\":120,\"note\":\"Practice\"}").andExpect(status().isOk());
+        modify(owner, id, "{\"confirmedSeconds\":60}").andExpect(status().isOk());
+        mvc.perform(get("/api/v1/focus-sessions/recent-completed").with(loginAs(owner.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].id").value(id.toString()))
+                .andExpect(jsonPath("$[0].skillName").value(owner.skill().getName()))
+                .andExpect(jsonPath("$[0].confirmedSeconds").value(60))
+                .andExpect(jsonPath("$[0].creditedMinutes").value(1))
+                .andExpect(jsonPath("$[0].note").value("Practice"));
+        mvc.perform(get("/api/v1/focus-sessions/recent-completed").with(loginAs(other.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
     void staleSessionMovesToReviewAndSecondStartReturnsTheSameConflictCode() throws Exception {
         Fixture fixture = fixture();
         addActiveGoal(fixture);
@@ -452,6 +855,22 @@ class FocusSessionPersistenceTest {
 
     private ResultActions current(Fixture fixture) throws Exception {
         return mvc.perform(get(FOCUS_SESSIONS + "/current").with(loginAs(fixture.user())));
+    }
+
+    private ResultActions action(Fixture fixture, UUID id, String operation, String body) throws Exception {
+        var request = post(FOCUS_SESSIONS + "/{id}/" + operation, id)
+                .with(loginAs(fixture.user())).with(csrf());
+        if (body != null) request.contentType(MediaType.APPLICATION_JSON).content(body);
+        return mvc.perform(request);
+    }
+
+    private ResultActions modify(Fixture fixture, UUID id, String body) throws Exception {
+        return mvc.perform(patch(FOCUS_SESSIONS + "/{id}", id).with(loginAs(fixture.user())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private ResultActions progress(Fixture fixture, String path) throws Exception {
+        return mvc.perform(get("/api/v1" + path).with(loginAs(fixture.user()))).andExpect(status().isOk());
     }
 
     private RequestPostProcessor loginAs(UserAccount user) {

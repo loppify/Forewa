@@ -19,6 +19,8 @@ public interface SkillRepository extends CrudRepository<SkillNode, UUID> {
 
     Optional<SkillNode> findSkillNodeByIdAndArchivedAtIsNullAndPath_UserId(UUID id, UUID path_user_id);
 
+    Optional<SkillNode> findSkillNodeByIdAndPath_UserId(UUID id, UUID userId);
+
 
     Optional<SkillNode> findSkillNodeByIdAndArchivedAtIsNullAndPath_UserIdAndPath(UUID id, UUID path_user_id, PersonalPath path);
 

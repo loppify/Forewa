@@ -5,7 +5,6 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
-import org.springframework.security.authorization.method.HandleAuthorizationDenied;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -153,6 +152,25 @@ public class GlobalExceptionHandler {
         problem.setTitle("Active focus already exists");
         problem.setDetail("You already have an active focus session.");
         problem.setProperty("code", "FOCUS_ALREADY_ACTIVE");
+        return problem;
+    }
+    @ExceptionHandler(FocusNotActive.class)
+    public ProblemDetail handleFocusNotActive(FocusNotActive e) {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.CONFLICT);
+        problem.setTitle("Provided focus session is not active.");
+        problem.setDetail("The requested focus session is not active.");
+        problem.setProperty("code", "FOCUS_NOT_ACTIVE");
+        return problem;
+    }
+
+    @ExceptionHandler(FocusTransitionError.class)
+    public ProblemDetail handleFocusTransitionError(FocusTransitionError e) {
+        HttpStatus status = "INVALID_FOCUS_DURATION".equals(e.getCode())
+                ? HttpStatus.BAD_REQUEST : HttpStatus.CONFLICT;
+        ProblemDetail problem = ProblemDetail.forStatus(status);
+        problem.setTitle("Focus session error");
+        problem.setDetail(e.getMessage());
+        problem.setProperty("code", e.getCode());
         return problem;
     }
 }

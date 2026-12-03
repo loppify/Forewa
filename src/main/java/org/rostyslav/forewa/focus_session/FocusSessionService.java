@@ -2,11 +2,7 @@ package org.rostyslav.forewa.focus_session;
 
 import jakarta.transaction.Transactional;
 import org.rostyslav.forewa.auth.UserAccount.UserAccount;
-import org.rostyslav.forewa.common.error.ActiveGoalRequired;
-import org.rostyslav.forewa.common.error.FocusAlreadyActive;
-import org.rostyslav.forewa.common.error.IllegalTimeZone;
-import org.rostyslav.forewa.common.error.ResourceNotFound;
-import org.rostyslav.forewa.common.error.SkillNotTrainable;
+import org.rostyslav.forewa.common.error.*;
 import org.rostyslav.forewa.skill.NodeType;
 import org.rostyslav.forewa.skill.SkillNode;
 import org.rostyslav.forewa.skill.SkillRepository;
@@ -18,7 +14,9 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.Optional;
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -40,7 +38,7 @@ public class FocusSessionService {
             throw new IllegalTimeZone("Set a valid time zone before starting focus.");
         }
         ZoneId zone = ZoneId.of(timezone);
-        Optional<FocusSession> staleSession = focusSessionRepository.findByUserAndStatus(
+        Optional<FocusSession> staleSession = focusSessionRepository.findFocusSessionByUserAndStatus(
                 user,
                 FocusSessionStatus.ACTIVE);
         Instant now = Instant.now();
@@ -92,11 +90,12 @@ public class FocusSessionService {
         focusSessionRepository.save(newFocusSession);
     }
 
-    public FocusSessionResponse getCurrentFocusSession(UserAccount user) {
-        FocusSession activeFocusSession = focusSessionRepository
-                .findByUserAndStatus(user,
-                        FocusSessionStatus.ACTIVE)
-                .orElseThrow(ActiveGoalRequired::new);
+    @Transactional
+    public Optional<FocusSessionResponse> getCurrentFocusSession(UserAccount user) {
+        Optional<FocusSession> current = focusSessionRepository
+                .findFocusSessionByUserAndStatus(user, FocusSessionStatus.ACTIVE);
+        if (current.isEmpty()) return Optional.empty();
+        FocusSession activeFocusSession = current.get();
         Instant now = Instant.now();
 
         Duration elapsed = Duration.between(activeFocusSession.getStartedAt(), now);
@@ -112,17 +111,119 @@ public class FocusSessionService {
                 activeFocusSession.getSkill(),
                 GoalStatus.ACTIVE);
 
-        return new FocusSessionResponse(
+        return Optional.of(new FocusSessionResponse(
                 activeFocusSession.getId(),
                 activeFocusSession.getSkill().getId(),
                 activeFocusSession.getSkill().getName(),
-                new GoalSummary(
+                skillGoal == null ? null : new GoalSummary(
                         skillGoal.getId(),
                         skillGoal.getTitle()
                 ),
                 activeFocusSession.getStatus(),
                 activeFocusSession.getStartedAt(),
                 activeFocusSession.getNote()
-        );
+        ));
+    }
+
+    @Transactional
+    public List<FocusSessionReviewItem> getReviewSessions(UserAccount user) {
+        return focusSessionRepository.findAllByUserAndStatusOrderByStartedAtDesc(user, FocusSessionStatus.REVIEW_REQUIRED)
+                .stream().map(FocusSessionReviewItem::from).toList();
+    }
+
+    @Transactional
+    public List<FocusSessionHistoryItem> getRecentCompletedSessions(UserAccount user) {
+        return focusSessionRepository.findTop20ByUserAndStatusOrderByStartedAtDesc(user, FocusSessionStatus.COMPLETED)
+                .stream().map(FocusSessionHistoryItem::from).toList();
+    }
+
+    @Transactional
+    public FocusSessionResult finishFocusSession(UUID sessionId, FocusSessionFinish request, UserAccount user) {
+        FocusSession focusSession = lockedSession(sessionId, user);
+        if (focusSession.getStatus() == FocusSessionStatus.COMPLETED) return FocusSessionResult.from(focusSession);
+        if (focusSession.getStatus() == FocusSessionStatus.DISCARDED) throw new FocusNotActive();
+        if (focusSession.getStatus() == FocusSessionStatus.REVIEW_REQUIRED) {
+            throw new FocusTransitionError("FOCUS_REVIEW_REQUIRED", "Review this focus session before completing it.");
+        }
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        Duration elapsed = Duration.between(focusSession.getStartedAt(), now);
+        int rawSeconds = Math.toIntExact(elapsed.toSeconds());
+        focusSession.setStoppedAt(now);
+        focusSession.setRawElapsedSeconds(rawSeconds);
+        if (request.note() != null) focusSession.setNote(request.note());
+        if (elapsed.compareTo(Duration.ofHours(10)) > 0) {
+            focusSession.setStatus(FocusSessionStatus.REVIEW_REQUIRED);
+        } else {
+            int confirmed = request.confirmedSeconds() == null ? rawSeconds : request.confirmedSeconds();
+            validateDuration(confirmed);
+            focusSession.setConfirmedSeconds(confirmed);
+            focusSession.setCorrected(request.confirmedSeconds() != null && confirmed != rawSeconds);
+            focusSession.setCreditedMinutes(confirmed / 60);
+            focusSession.setStatus(FocusSessionStatus.COMPLETED);
+        }
+        focusSessionRepository.save(focusSession);
+        return FocusSessionResult.from(focusSession);
+    }
+
+    @Transactional
+    public FocusSessionResult reviewFocusSession(UUID sessionId, FocusSessionReview request, UserAccount user) {
+        FocusSession session = lockedSession(sessionId, user);
+        if (session.getStatus() != FocusSessionStatus.REVIEW_REQUIRED) {
+            throw new FocusTransitionError("INVALID_FOCUS_TRANSITION", "Only sessions requiring review can be reviewed.");
+        }
+        validateDuration(request.confirmedSeconds());
+        session.setConfirmedSeconds(request.confirmedSeconds());
+        session.setCreditedMinutes(request.confirmedSeconds() / 60);
+        session.setCorrected(true);
+        session.setCorrectionNote(request.correctionNote());
+        session.setStatus(FocusSessionStatus.COMPLETED);
+        return FocusSessionResult.from(session);
+    }
+
+    @Transactional
+    public FocusSessionResult discardFocusSession(UUID sessionId, UserAccount user) {
+        FocusSession session = lockedSession(sessionId, user);
+        if (session.getStatus() != FocusSessionStatus.ACTIVE && session.getStatus() != FocusSessionStatus.REVIEW_REQUIRED) {
+            throw new FocusTransitionError("INVALID_FOCUS_TRANSITION", "Only active sessions or sessions requiring review can be discarded.");
+        }
+        if (session.getStatus() == FocusSessionStatus.ACTIVE) {
+            Instant now = Instant.now();
+            session.setStoppedAt(now);
+            session.setRawElapsedSeconds(Math.toIntExact(Duration.between(session.getStartedAt(), now).toSeconds()));
+        }
+        session.setStatus(FocusSessionStatus.DISCARDED);
+        session.setConfirmedSeconds(null);
+        session.setCreditedMinutes(0);
+        return FocusSessionResult.from(session);
+    }
+
+    @Transactional
+    public FocusSessionResult modifyCompletedSession(UUID sessionId, FocusSessionModify request, UserAccount user) {
+        FocusSession session = lockedSession(sessionId, user);
+        if (session.getStatus() != FocusSessionStatus.COMPLETED) {
+            throw new FocusTransitionError("INVALID_FOCUS_TRANSITION", "Only completed sessions can be corrected.");
+        }
+        if (request.confirmedSecondsProvided()) {
+            validateDuration(request.confirmedSeconds());
+            if (!request.confirmedSeconds().equals(session.getConfirmedSeconds())) {
+                session.setConfirmedSeconds(request.confirmedSeconds());
+                session.setCreditedMinutes(request.confirmedSeconds() / 60);
+                session.setCorrected(true);
+            }
+        }
+        if (request.noteProvided()) session.setNote(request.note());
+        if (request.correctionNoteProvided()) session.setCorrectionNote(request.correctionNote());
+        return FocusSessionResult.from(session);
+    }
+
+    private FocusSession lockedSession(UUID sessionId, UserAccount user) {
+        return focusSessionRepository.findFocusSessionByIdAndUser(sessionId, user)
+                .orElseThrow(() -> new ResourceNotFound("Session with id " + sessionId));
+    }
+
+    private void validateDuration(Integer seconds) {
+        if (seconds == null || seconds < 0 || seconds > 36_000) {
+            throw new FocusTransitionError("INVALID_FOCUS_DURATION", "Confirmed duration must be between 0 and 36000 seconds.");
+        }
     }
 }

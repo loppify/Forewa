@@ -58,3 +58,13 @@
 .settings-toggle input:focus-visible+.toggle-track{outline:2px solid var(--teal);outline-offset:3px}
 .settings-footnote{color:var(--soft);font-size:11px;margin:12px 0 0}
 @media(max-width:720px){.graph-layout .info-card{display:block}.graph-layout .info-card .info-symbol{margin-bottom:16px}.graph-layout .info-card .button{margin-top:23px}.skill-graph{height:clamp(310px,57vh,540px)}.graph-legend,.graph-controls{gap:7px}.graph-hint{font-size:10px}}
+
+/* Focus surfaces share the existing card, type, and accent palette. */
+.focus-root{width:min(1120px,100%);margin:0 auto;padding:24px clamp(24px,5vw,78px) 0;display:grid;gap:12px}
+.focus-running{padding:18px 22px;display:flex;align-items:center;gap:24px;border-color:#91d9d047;background:linear-gradient(112deg,#253749,#1a293a)}
+.focus-info{flex:1;min-width:0}.focus-info .eyebrow-small{color:var(--teal);margin:0 0 4px}.focus-info strong,.focus-info small,.focus-review-item strong,.focus-review-item small{display:block}.focus-info strong,.focus-review-item strong{font-size:14px}.focus-info small,.focus-review-item small{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.focus-clock{font-size:24px;font-weight:600;letter-spacing:.04em;font-variant-numeric:tabular-nums;color:var(--teal)}.focus-actions{display:flex;gap:8px;flex-wrap:wrap}
+.focus-review{padding:18px 22px}.focus-review-heading p{font-size:12px;color:var(--muted)}.focus-review-list{display:grid;gap:10px;margin-top:12px}.focus-review-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:10px;border-top:1px solid var(--line)}
+.focus-start{margin-top:16px}.level-progress{min-width:0;flex:1}.progress-track{height:5px;border-radius:20px;overflow:hidden;background:#ffffff1a;margin-top:8px}.progress-track span{height:100%;display:block;background:var(--teal);border-radius:inherit}.focus-result{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}.focus-result div{border:1px solid var(--line);border-radius:10px;padding:12px}.focus-result small,.focus-result strong{display:block}.focus-result small{font-size:10px;letter-spacing:.1em;color:var(--soft)}.focus-result strong{font-size:15px;margin-top:4px}.focus-result-note{color:var(--muted);font-size:11px;margin-top:8px}
+.focus-history{margin-top:35px}.focus-history .focus-review-item:first-child{padding-top:0;border-top:0}.focus-history .focus-review-item+.focus-review-item{margin-top:10px}
+@media(max-width:720px){.focus-root{padding:18px 20px 0}.focus-running{flex-wrap:wrap;gap:12px}.focus-info{flex-basis:60%}.focus-clock{margin-left:auto;font-size:20px}.focus-actions{width:100%}.focus-review-item{align-items:flex-start;flex-direction:column}}
