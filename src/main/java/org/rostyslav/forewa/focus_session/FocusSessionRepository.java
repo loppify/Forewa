@@ -11,6 +11,7 @@ import org.springframework.stereotype.Repository;
 import java.util.Optional;
 import java.util.List;
 import java.util.UUID;
+import java.time.LocalDate;
 
 @Repository
 public interface FocusSessionRepository extends CrudRepository<FocusSession, UUID> {
@@ -35,6 +36,29 @@ public interface FocusSessionRepository extends CrudRepository<FocusSession, UUI
 
     @Query("select coalesce(sum(f.creditedMinutes), 0) from FocusSession f where f.user.id = :userId and f.skill.path.id = :pathId and f.status = org.rostyslav.forewa.focus_session.FocusSessionStatus.COMPLETED")
     long pathXp(@Param("userId") UUID userId, @Param("pathId") UUID pathId);
+
+    @Query("""
+            select coalesce(sum(f.creditedMinutes), 0) from FocusSession f
+            where f.user.id = :userId and f.rewardLocalDate = :date
+              and f.rewardEligibleSnapshot = true
+              and f.status = org.rostyslav.forewa.focus_session.FocusSessionStatus.COMPLETED
+            """)
+    long eligibleMinutesForRewardDay(@Param("userId") UUID userId, @Param("date") LocalDate date);
+
+    @Query("""
+            select distinct f.user.id from FocusSession f
+            where f.rewardEligibleSnapshot = true
+              and f.status = org.rostyslav.forewa.focus_session.FocusSessionStatus.COMPLETED
+            """)
+    List<UUID> rewardEligibleUserIds();
+
+    @Query("""
+            select distinct f.rewardLocalDate from FocusSession f
+            where f.user.id = :userId and f.rewardEligibleSnapshot = true
+              and f.status = org.rostyslav.forewa.focus_session.FocusSessionStatus.COMPLETED
+            order by f.rewardLocalDate
+            """)
+    List<LocalDate> rewardEligibleDates(@Param("userId") UUID userId);
 
     @Query(value = """
             WITH RECURSIVE descendants(id) AS (

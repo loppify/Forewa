@@ -82,9 +82,9 @@ The full session is assigned to its start-local date even if finished after midn
 
 ## Explicit sprint design decisions (review before implementation)
 
-**D3-01 — Correction after spending.** The BRD prohibits spending that takes the balance below zero, but also requires truthful corrections and signed adjustments. The existing documents do not specify how to resolve a correction that removes already-spent credit. Proposed interpretation: permit a signed negative balance caused by correction only, block every new spend until sufficient credit returns, and display the deficit clearly. Never clamp the balance, silently erase spending, or refuse a legitimate duration correction. Example: earn €5, spend €5, correct eligible time from 100 to 60 minutes → balance −€2, new spends forbidden. Future earnings offset the deficit. If the owner instead wants an absolute non-negative invariant, a different business policy must be agreed before this checkpoint; it cannot coexist with all corrections and immutable spending without additional accounting rules.
+**D3-01 — Correction after spending (accepted by developer, 2026-12-04).** Permit a signed negative balance caused by correction only, block every new spend until sufficient credit returns, and display the deficit clearly. Never clamp the balance, silently erase spending, or refuse a legitimate duration correction. Example: earn €5, spend €5, correct eligible time from 100 to 60 minutes → balance −€2, new spends forbidden. Future earnings offset the deficit. Spending and deficit display remain later checkpoints.
 
-**D3-02 — Existing Sprint 2 data.** Proposed: backfill earnings once for every historical eligible completed session using its existing snapshots, including archived skills. Do not infer eligibility from current skill settings. Use a repeat-safe reconciliation path, no new XP and no duplicate adjustments. Review the intended effective date before running on real data. If a launch-date cutoff is preferred, document it as a change to the reward policy and apply the same cutoff in every recalculation.
+**D3-02 — Existing Sprint 2 data (accepted by developer, 2026-12-04).** Backfill earnings for all historical eligible completed sessions using their existing snapshots, including archived skills. Do not infer eligibility from current skill settings. Use a repeat-safe reconciliation path, no new XP and no duplicate adjustments. Checkpoint 5 implements and verifies this before it is run on real data.
 
 **D3-03 — Serialization.** Use a single per-user reward serialization point for all earning adjustments, corrections, backfill and spending, in addition to the already-existing owner-scoped focus row lock. Proposed implementation strategy is in Checkpoint 4; exact repository methods are developer-led. Do not rely on only the daily accrual lock for a balance spanning all days.
 
@@ -422,3 +422,18 @@ Suggested first developer-led reasoning task (after schema/calculator): explain 
 Start with Checkpoint 1 only: inspect existing V4 and migration sequence; add `RewardDailyAccrual`, `RewardTransaction`, `RewardTransactionType`, constraints and PostgreSQL persistence tests. Then implement the pure calculator. Review D3-01 and D3-02 before integrating any reward writes or backfilling the existing database.
 
 Sprint 1 and Sprint 2 documents remain unchanged. After Sprint 3, the next planned epic is prerequisites, optional mastery and quests; exact sprint split is to be determined after this gate.
+
+## Reward rollout and historical reconciliation
+
+Historical reconciliation is an operator-invoked command, not an HTTP endpoint and not an automatic startup job. It uses each session's saved eligibility/date, takes the same per-user lock as live reward writes, and commits one user at a time. Running it again recalculates the same targets and does not append duplicate adjustments. A restart after a failure can safely resume by rerunning it.
+
+For an existing database, stop the normal application, build the executable jar, and run the command from the project directory with the usual database and OAuth configuration available. Flyway applies V5 before reconciliation. Only after the command completes successfully should the normal reward-enabled application be started:
+
+```bash
+mvn -DskipTests package
+java -Dloader.main=org.rostyslav.forewa.reward.RewardReconciliationCommand \
+  -cp target/Forewa-0.0.1-SNAPSHOT.jar \
+  org.springframework.boot.loader.launch.PropertiesLauncher --server.port=0
+```
+
+The command temporarily starts the normal application context on an ephemeral port, reconciles, then closes it. It has been exercised against a disposable PostgreSQL database; the developer's persistent database has not been reconciled by the assistant. The normal-UI exit scenario in §13 still requires a real-service walkthrough before declaring Sprint 3 passed.

@@ -3,6 +3,7 @@ package org.rostyslav.forewa.focus_session;
 import jakarta.transaction.Transactional;
 import org.rostyslav.forewa.auth.UserAccount.UserAccount;
 import org.rostyslav.forewa.common.error.*;
+import org.rostyslav.forewa.reward.RewardAccrualService;
 import org.rostyslav.forewa.skill.NodeType;
 import org.rostyslav.forewa.skill.SkillNode;
 import org.rostyslav.forewa.skill.SkillRepository;
@@ -24,11 +25,14 @@ public class FocusSessionService {
     private final FocusSessionRepository focusSessionRepository;
     private final SkillRepository skillRepository;
     private final GoalRepository goalRepository;
+    private final RewardAccrualService rewards;
 
-    public FocusSessionService(FocusSessionRepository focusSessionRepository, SkillRepository skillRepository, GoalRepository goalRepository) {
+    public FocusSessionService(FocusSessionRepository focusSessionRepository, SkillRepository skillRepository, GoalRepository goalRepository,
+                               RewardAccrualService rewards) {
         this.focusSessionRepository = focusSessionRepository;
         this.skillRepository = skillRepository;
         this.goalRepository = goalRepository;
+        this.rewards = rewards;
     }
 
     @Transactional
@@ -148,21 +152,24 @@ public class FocusSessionService {
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         Duration elapsed = Duration.between(focusSession.getStartedAt(), now);
         int rawSeconds = Math.toIntExact(elapsed.toSeconds());
+        boolean stale = elapsed.compareTo(Duration.ofHours(10)) > 0;
+        int confirmed = request.confirmedSeconds() == null ? rawSeconds : request.confirmedSeconds();
+        if (!stale) validateDuration(confirmed);
+        UserAccount rewardUser = !stale && focusSession.isRewardEligibleSnapshot() ? rewards.lockUser(user.getId()) : null;
         focusSession.setStoppedAt(now);
         focusSession.setRawElapsedSeconds(rawSeconds);
         if (request.note() != null) focusSession.setNote(request.note());
-        if (elapsed.compareTo(Duration.ofHours(10)) > 0) {
+        if (stale) {
             focusSession.setStatus(FocusSessionStatus.REVIEW_REQUIRED);
         } else {
-            int confirmed = request.confirmedSeconds() == null ? rawSeconds : request.confirmedSeconds();
-            validateDuration(confirmed);
             focusSession.setConfirmedSeconds(confirmed);
             focusSession.setCorrected(request.confirmedSeconds() != null && confirmed != rawSeconds);
             focusSession.setCreditedMinutes(confirmed / 60);
             focusSession.setStatus(FocusSessionStatus.COMPLETED);
         }
         focusSessionRepository.save(focusSession);
-        return FocusSessionResult.from(focusSession);
+        int rewardDelta = rewardUser == null ? 0 : rewards.recalculateLocked(rewardUser, focusSession.getRewardLocalDate());
+        return FocusSessionResult.from(focusSession, rewardDelta);
     }
 
     @Transactional
@@ -172,12 +179,14 @@ public class FocusSessionService {
             throw new FocusTransitionError("INVALID_FOCUS_TRANSITION", "Only sessions requiring review can be reviewed.");
         }
         validateDuration(request.confirmedSeconds());
+        UserAccount rewardUser = session.isRewardEligibleSnapshot() ? rewards.lockUser(user.getId()) : null;
         session.setConfirmedSeconds(request.confirmedSeconds());
         session.setCreditedMinutes(request.confirmedSeconds() / 60);
         session.setCorrected(true);
         session.setCorrectionNote(request.correctionNote());
         session.setStatus(FocusSessionStatus.COMPLETED);
-        return FocusSessionResult.from(session);
+        int rewardDelta = rewardUser == null ? 0 : rewards.recalculateLocked(rewardUser, session.getRewardLocalDate());
+        return FocusSessionResult.from(session, rewardDelta);
     }
 
     @Transactional
@@ -200,20 +209,23 @@ public class FocusSessionService {
     @Transactional
     public FocusSessionResult modifyCompletedSession(UUID sessionId, FocusSessionModify request, UserAccount user) {
         FocusSession session = lockedSession(sessionId, user);
+        int rewardDelta = 0;
         if (session.getStatus() != FocusSessionStatus.COMPLETED) {
             throw new FocusTransitionError("INVALID_FOCUS_TRANSITION", "Only completed sessions can be corrected.");
         }
         if (request.confirmedSecondsProvided()) {
             validateDuration(request.confirmedSeconds());
             if (!request.confirmedSeconds().equals(session.getConfirmedSeconds())) {
+                UserAccount rewardUser = session.isRewardEligibleSnapshot() ? rewards.lockUser(user.getId()) : null;
                 session.setConfirmedSeconds(request.confirmedSeconds());
                 session.setCreditedMinutes(request.confirmedSeconds() / 60);
                 session.setCorrected(true);
+                if (rewardUser != null) rewardDelta = rewards.recalculateLocked(rewardUser, session.getRewardLocalDate());
             }
         }
         if (request.noteProvided()) session.setNote(request.note());
         if (request.correctionNoteProvided()) session.setCorrectionNote(request.correctionNote());
-        return FocusSessionResult.from(session);
+        return FocusSessionResult.from(session, rewardDelta);
     }
 
     private FocusSession lockedSession(UUID sessionId, UserAccount user) {

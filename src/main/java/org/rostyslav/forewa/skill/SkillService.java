@@ -27,6 +27,7 @@ public class SkillService {
                                          UserAccount user) throws ResourceNotFound {
         PersonalPath path = pathRepository.findByIdAndUserId(pathId,
                 user.getId()).orElseThrow(() -> new ResourceNotFound("Skill with id " + pathId + " not found"));
+        validateRewardEligibility(skillNodeCreate.nodeType(), skillNodeCreate.rewardEligible());
         SkillNode parentSkill = null;
         SkillNode skillNode = new SkillNode();
         if (skillNodeCreate.parentId() != null) {
@@ -60,6 +61,9 @@ public class SkillService {
             skillNode.setSortOrder(0);
         }
         skillNode.setNodeType(skillNodeCreate.nodeType());
+        if (skillNodeCreate.rewardEligible() != null) {
+            skillNode.setRewardEligible(skillNodeCreate.rewardEligible());
+        }
         SkillNode savedSkill = skillRepository.save(skillNode);
 
         return new SkillNodeResponse(
@@ -69,7 +73,8 @@ public class SkillService {
                 savedSkill.getNodeType(),
                 savedSkill.getName(),
                 savedSkill.getDescription(),
-                savedSkill.getSortOrder()
+                savedSkill.getSortOrder(),
+                savedSkill.getRewardEligible()
         );
     }
 
@@ -89,7 +94,8 @@ public class SkillService {
                     skillNode.getNodeType(),
                     skillNode.getName(),
                     skillNode.getDescription(),
-                    skillNode.getSortOrder()
+                    skillNode.getSortOrder(),
+                    skillNode.getRewardEligible()
             ));
         }
         return responses;
@@ -108,7 +114,8 @@ public class SkillService {
                 skillNode.getNodeType(),
                 skillNode.getName(),
                 skillNode.getDescription(),
-                skillNode.getSortOrder()
+                skillNode.getSortOrder(),
+                skillNode.getRewardEligible()
         );
     }
 
@@ -118,6 +125,8 @@ public class SkillService {
                 .orElseThrow(() -> new ResourceNotFound(
                         "Skill with id " + skillId + " not found"
                 ));
+
+        validateRewardEligibility(skillNode.getNodeType(), request.rewardEligible());
 
         if (request.parentId() != null) {
             SkillNode skillNodeParent = skillRepository
@@ -154,6 +163,9 @@ public class SkillService {
         if (request.sortOrder() != null) {
             skillNode.setSortOrder(request.sortOrder());
         }
+        if (request.rewardEligible() != null) {
+            skillNode.setRewardEligible(request.rewardEligible());
+        }
 
         SkillNode updatedSkill = skillRepository.save(skillNode);
 
@@ -164,8 +176,15 @@ public class SkillService {
                 updatedSkill.getNodeType(),
                 updatedSkill.getName(),
                 updatedSkill.getDescription(),
-                updatedSkill.getSortOrder()
+                updatedSkill.getSortOrder(),
+                updatedSkill.getRewardEligible()
         );
+    }
+
+    private void validateRewardEligibility(NodeType type, Boolean rewardEligible) {
+        if (type == NodeType.CATEGORY && Boolean.TRUE.equals(rewardEligible)) {
+            throw new NodeTypeViolation();
+        }
     }
 
     public void archiveSkill(UUID skillId, UserAccount user) {

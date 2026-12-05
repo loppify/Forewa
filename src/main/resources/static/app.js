@@ -1,7 +1,7 @@
 "use strict";
 
 const API = "/api/v1";
-const state = { me: null, paths: [], csrf: null, viewSequence: 0, skillView: "tree", graph: null, focus: null, reviews: [], focusRefresh: 0 };
+const state = { me: null, paths: [], csrf: null, viewSequence: 0, skillView: "tree", graph: null, focus: null, reviews: [], focusRefresh: 0, rewardPage: 0 };
 const view = document.querySelector("#view");
 const modalRoot = document.querySelector("#modal-root");
 const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -123,14 +123,16 @@ function pathCard(path, index) {
 }
 
 async function homePage() {
-  const [paths, progress, history] = await Promise.all([api("/paths"), api("/progress/character"), api("/focus-sessions/recent-completed")]);
+  const [paths, progress, history, rewards, rewardHistory] = await Promise.all([api("/paths"), api("/progress/character"), api("/focus-sessions/recent-completed"), api("/rewards"), api(`/rewards/transactions?page=${state.rewardPage}&size=20`)]);
   state.paths = paths;
   state.focusHistory = history;
+  state.rewards = rewards;
   const firstName = (state.me.displayName || "friend").split(" ")[0];
   const cards = state.paths.slice(0, 4).map(pathCard).join("");
   return `<span class="eyebrow"><span class="eyebrow-line"></span> THE JOURNEY CONTINUES</span>
     <section class="card hero"><h1>Make space for<br><span class="highlight">what you can become.</span></h1><p>Welcome back, ${esc(firstName)}. Each path begins with one meaningful step.</p><button class="button button-primary" type="button" data-action="new-path">＋ Create a path <span aria-hidden="true">↗</span></button></section>
     <section class="stat-row" aria-label="Your progress"><div class="card stat-card"><span class="stat-icon">◇</span><div><strong>${state.paths.length}</strong><small>Paths started</small></div></div><div class="card stat-card"><span class="stat-icon">✦</span><div><strong>Level ${progress.level}</strong><small>${progress.xp.toLocaleString()} lifetime XP</small></div></div><div class="card stat-card"><span class="stat-icon">◷</span><div class="level-progress"><strong>${Math.floor(progress.progressPercentage)}%</strong><small>${progress.nextThreshold == null ? "Maximum level" : `${progress.xpNeededToNext.toLocaleString()} XP to next level`}</small><div class="progress-track" role="progressbar" aria-label="Progress to next level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(progress.progressPercentage)}"><span style="width:${Math.max(0, Math.min(100, progress.progressPercentage))}%"></span></div></div></div></section>
+    ${rewardPanel(rewards, rewardHistory)}
     <div class="section-heading"><div><span class="section-kicker">YOUR WORLD</span><h2>Paths to explore</h2></div>${link("#/paths", "View all ↗")}</div>
     ${state.paths.length ? `<div class="path-grid">${cards}<button class="card path-card add-card" type="button" data-action="new-path"><span class="add-icon">＋</span><strong>New path</strong><span>Begin something meaningful</span></button></div>` : empty("✦", "Your journey starts here", "Create a path for a skill or direction you want to develop.", `<button class="button button-primary" type="button" data-action="new-path">Create your first path</button>`)}
     ${history.length ? `<section class="focus-history"><div class="section-heading"><div><span class="section-kicker">YOUR PRACTICE</span><h2>Recent focus</h2></div></div><div class="card focus-review">${history.map(item => `<div class="focus-review-item"><div><strong>${esc(item.skillName)}</strong><small>${esc(new Date(item.startedAt).toLocaleString())} · ${item.creditedMinutes} min · ${item.creditedMinutes} XP</small></div><button class="button button-ghost button-small" type="button" data-action="focus-edit" data-id="${esc(item.id)}">Edit session</button></div>`).join("")}</div></section>` : ""}`;
@@ -185,7 +187,7 @@ async function skillPage(skillId) {
   const isTrainable = skill.nodeType === "TRAINABLE";
   return `<div class="breadcrumb">${link("#/paths", "My paths")}<span>/</span>${link(`#/paths/${urlId(path.id)}`, path.name)}<span>/</span><strong>${esc(skill.name)}</strong></div><span class="eyebrow"><span class="eyebrow-line"></span> ${isTrainable ? "TRAINABLE SKILL" : "CATEGORY"}</span>
     <div class="page-header"><div><h1>${esc(skill.name)}<em>.</em></h1><p>${esc(skill.description || (isTrainable ? "Give this skill a clear destination." : "An organizing space for the skills below."))}</p></div><div class="header-actions"><button class="button button-ghost" type="button" data-action="edit-skill">Edit skill</button>${isTrainable ? `<button class="button button-primary" type="button" data-action="new-goal" data-status="${current ? "PLANNED" : "ACTIVE"}">＋ ${current ? "Plan next goal" : "Set a goal"}</button>` : `<button class="button button-primary" type="button" data-action="add-child" data-id="${esc(skill.id)}">＋ Add child</button>`}</div></div>
-    <div class="card skill-banner"><div><span class="eyebrow-small">${isTrainable ? "YOUR NEXT STEP" : "SKILL BRANCH"}</span><h2>${isTrainable ? current ? "Your destination is set." : "Where do you want to get?" : "Your skills live here."}</h2><p>${isTrainable ? current ? "Keep the goal in sight. Your practice will have a purpose." : "Set a current goal before starting focus." : "Add categories or trainable skills under this branch to build your tree."}</p><p><strong>${progress.xp.toLocaleString()} XP</strong> · ${progress.xp.toLocaleString()} focused minutes${!isTrainable ? " across this branch" : ""}</p>${isTrainable && current ? `<button class="button button-primary button-small focus-start" type="button" data-action="focus-start" data-id="${esc(skill.id)}">◷ Start focus</button>` : ""}</div><span class="info-symbol" aria-hidden="true">✦</span></div>
+    <div class="card skill-banner"><div><span class="eyebrow-small">${isTrainable ? "YOUR NEXT STEP" : "SKILL BRANCH"}</span><h2>${isTrainable ? current ? "Your destination is set." : "Where do you want to get?" : "Your skills live here."}</h2><p>${isTrainable ? current ? "Keep the goal in sight. Your practice will have a purpose." : "Set a current goal before starting focus." : "Add categories or trainable skills under this branch to build your tree."}</p><p><strong>${progress.xp.toLocaleString()} XP</strong> · ${progress.xp.toLocaleString()} focused minutes${!isTrainable ? " across this branch" : ""}</p>${isTrainable ? `<p>Reward eligibility: <strong>${skill.rewardEligible ? "On" : "Off"}</strong> · XP is earned either way.</p><button class="button button-ghost button-small focus-start" type="button" data-action="reward-eligibility" data-id="${esc(skill.id)}">Turn reward ${skill.rewardEligible ? "off" : "on"}</button>` : ""} ${isTrainable && current ? `<button class="button button-primary button-small focus-start" type="button" data-action="focus-start" data-id="${esc(skill.id)}">◷ Start focus</button>` : ""}</div><span class="info-symbol" aria-hidden="true">✦</span></div>
     ${isTrainable ? `<div class="goal-grid"><section class="goal-section"><div class="section-heading"><div><span class="section-kicker">01 / IN FOCUS</span><h2>Current goal</h2></div></div>${current ? goalCard(current, "current") : empty("◎", "No current goal", "Set an outcome you can recognize when you reach it.", `<button class="button button-primary button-small" type="button" data-action="new-goal" data-status="ACTIVE">Set current goal</button>`)}</section>
     <section class="goal-section"><div class="section-heading"><div><span class="section-kicker">02 / UP NEXT</span><h2>Planned goals <span class="goal-count">${planned.length}</span></h2></div><button class="button-link" type="button" data-action="new-goal" data-status="PLANNED">＋ Add planned</button></div>${planned.length ? `<div class="goal-grid">${planned.map(goal => goalCard(goal, "planned")).join("")}</div>` : empty("◇", "Room to dream ahead", "Add a future goal while you work on the one in front of you.")}</section>
     <section class="goal-section"><div class="section-heading"><div><span class="section-kicker">03 / YOUR STORY</span><h2>Goal history <span class="goal-count">${history.length}</span></h2></div></div>${history.length ? `<div class="goal-grid">${history.map(goal => goalCard(goal, "history")).join("")}</div>` : empty("✧", "A story in the making", "Goals you achieve, replace, or leave behind will appear here.")}</section></div>` : `<div class="two-column"><section class="card panel"><div class="panel-head"><h2>Skills in this branch</h2></div><p class="panel-note">Return to the path to see the complete skill tree and add skills here.</p><a class="button button-secondary" style="margin-top:20px" href="#/paths/${urlId(path.id)}">Open skill tree ↗</a></section></div>`}
@@ -277,6 +279,47 @@ function openGoalForm(skill, goal = null, status = "PLANNED") {
     }, goal ? "Save changes" : "Create goal");
 }
 
+function parseEuroCents(value) {
+  const match = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(value.trim());
+  if (!match) throw new Error("Enter a positive amount with at most two decimal places.");
+  const cents = BigInt(match[1]) * 100n + BigInt((match[2] || "").padEnd(2, "0"));
+  if (cents <= 0n || cents > 2147483647n) throw new Error("Enter an amount between €0.01 and €21,474,836.47.");
+  return Number(cents);
+}
+
+function money(cents) {
+  const negative = cents < 0;
+  const amount = Math.abs(cents);
+  return `${negative ? "−" : ""}€${Math.floor(amount / 100).toLocaleString()}.${String(amount % 100).padStart(2, "0")}`;
+}
+
+function rewardPanel(rewards, history) {
+  return `<section class="card reward-panel"><div class="panel-head"><div><span class="eyebrow-small">✦ PERSONAL REWARD</span><h2>Your reward balance</h2></div><strong class="reward-balance ${rewards.balanceCents < 0 ? "reward-deficit" : ""}">${money(rewards.balanceCents)}</strong></div>
+    <p>Today: ${money(rewards.earnedCentsToday)} / ${money(rewards.dailyCapCents)} · ${rewards.eligibleMinutesToday} eligible minutes · ${rewards.minutesToNextReward == null ? "Daily cap reached" : `${rewards.minutesToNextReward} min to next €1`}</p>
+    ${rewards.balanceCents < 0 ? `<p class="reward-deficit">A past correction reduced your balance. New credit will offset this deficit.</p>` : ""}
+    <p>Personal bookkeeping only; no money is stored or transferred. Focus XP is separate.</p>
+    <button class="button button-secondary button-small" type="button" data-action="reward-spend" ${rewards.balanceCents <= 0 ? "disabled" : ""}>Record spending</button>
+    ${history.length ? `<div class="reward-history"><span class="eyebrow-small">REWARD ACTIVITY · PAGE ${state.rewardPage + 1}</span>${history.map(item => `<div class="reward-entry"><div><strong>${esc(item.type === "SPEND" ? item.description : "Focus earning adjustment")}</strong><small>${esc(new Date(item.createdAt).toLocaleString())}${item.localDate ? ` · earning date ${esc(item.localDate)}` : ""}</small></div><strong class="${item.amountCents < 0 ? "reward-deficit" : "reward-positive"}">${item.amountCents > 0 ? "+" : ""}${money(item.amountCents)}</strong></div>`).join("")}</div>` : `<p>No reward activity on this page.</p>`}${state.rewardPage > 0 ? `<button class="button button-ghost button-small" type="button" data-action="reward-previous">← Newer</button>` : ""} ${history.length === 20 ? `<button class="button button-ghost button-small" type="button" data-action="reward-next">Older →</button>` : ""}</section>`;
+}
+
+function openRewardSpend() {
+  openModal("Record spending", `Available balance: ${money(state.rewards.balanceCents)}. This is personal bookkeeping.`,
+    field("amount", "Amount · euros", { required: true, placeholder: "e.g. 2.50", hint: "Use up to two decimal places." }) +
+    field("description", "Description", { required: true, max: 240, placeholder: "e.g. Book" }),
+    async form => {
+      const amountCents = parseEuroCents(form.get("amount"));
+      const description = form.get("description").trim();
+      if (!description) throw new Error("Add a description.");
+      try {
+        await api("/rewards/spends", { method: "POST", body: { amountCents, description } });
+      } catch (error) {
+        if (error.status !== 0) throw error;
+        return () => { notify("Could not confirm the spend. Check reward history before trying again.", "error"); route(); };
+      }
+      return () => { notify("Spending recorded."); route(); };
+    }, "Record spending");
+}
+
 const elapsedSeconds = startedAt => Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
 const durationLabel = seconds => {
   const value = Math.max(0, Math.floor(seconds || 0));
@@ -324,7 +367,7 @@ function focusDuration(form) {
 async function showFocusResult(result) {
   const [skill, character] = await Promise.all([api(`/skills/${urlId(result.skillId)}/progress`), api("/progress/character")]);
   openModal("A step forward", "Your focus has been saved.",
-    `<div class="focus-result"><div><small>FOCUSED</small><strong>${result.creditedMinutes} min</strong></div><div><small>XP GAINED</small><strong>+${result.creditedMinutes} XP</strong></div><div><small>SKILL XP</small><strong>${skill.xp.toLocaleString()}</strong></div><div><small>CHARACTER</small><strong>Level ${character.level} · ${character.xp.toLocaleString()} XP</strong></div></div><div class="progress-track" role="progressbar" aria-label="Progress to next level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(character.progressPercentage)}"><span style="width:${Math.max(0, Math.min(100, character.progressPercentage))}%"></span></div><p class="focus-result-note">${character.nextThreshold == null ? "Maximum level reached" : `${character.xpNeededToNext.toLocaleString()} XP to the next level`}</p>`,
+    `<div class="focus-result"><div><small>FOCUSED</small><strong>${result.creditedMinutes} min</strong></div><div><small>XP GAINED</small><strong>+${result.creditedMinutes} XP</strong></div><div><small>REWARD CHANGE</small><strong>${result.rewardDeltaCents > 0 ? "+" : ""}${money(result.rewardDeltaCents || 0)}</strong></div><div><small>SKILL XP</small><strong>${skill.xp.toLocaleString()}</strong></div><div><small>CHARACTER</small><strong>Level ${character.level} · ${character.xp.toLocaleString()} XP</strong></div></div><div class="progress-track" role="progressbar" aria-label="Progress to next level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(character.progressPercentage)}"><span style="width:${Math.max(0, Math.min(100, character.progressPercentage))}%"></span></div><p class="focus-result-note">${character.nextThreshold == null ? "Maximum level reached" : `${character.xpNeededToNext.toLocaleString()} XP to the next level`}</p>`,
     async () => {}, "Done");
 }
 
@@ -358,9 +401,8 @@ function openFocusEdit(session) {
     field("note", "Note · optional", { kind: "textarea", value: session.note || "" }) +
     field("correctionNote", "Correction note · optional", { kind: "textarea", value: session.correctionNote || "" }),
     async form => {
-      await api(`/focus-sessions/${urlId(session.id)}`, { method: "PATCH", body: { confirmedSeconds: focusDuration(form), note: form.get("note").trim() || null, correctionNote: form.get("correctionNote").trim() || null } });
-      await route();
-      notify("Focus session updated.");
+      const result = await api(`/focus-sessions/${urlId(session.id)}`, { method: "PATCH", body: { confirmedSeconds: focusDuration(form), note: form.get("note").trim() || null, correctionNote: form.get("correctionNote").trim() || null } });
+      return () => { notify(`Session updated. Reward change: ${result.rewardDeltaCents > 0 ? "+" : ""}${money(result.rewardDeltaCents || 0)}.`); route(); };
     }, "Save changes");
 }
 
@@ -370,7 +412,7 @@ function openTimezone(firstVisit = false) {
     `<div class="profile-panel"><div class="profile-row">Signed in as<strong>${esc(state.me.email)}</strong></div></div><div class="divider"></div>` + field("timezone", "Your timezone", { value: state.me.timezone || detected, required: true, hint: "Use an IANA zone, such as Europe/Berlin." }) + `<div class="divider"></div><label class="settings-toggle" for="skill-view-toggle"><span><strong>Graph view</strong><small>Show paths as connected nodes instead of the nested tree.</small></span><input id="skill-view-toggle" type="checkbox" role="switch" ${state.skillView === "graph" ? "checked" : ""}><span class="toggle-track" aria-hidden="true"></span></label><p class="settings-footnote">Saved in this browser for your account. You can switch back anytime.</p><div class="divider"></div><button id="signout-button" type="button" class="button button-ghost" style="width:100%">Sign out</button>`,
     async form => {
       state.me = await api("/me", { method: "PATCH", body: { timezone: form.get("timezone").trim() } });
-      notify("Timezone saved."); showApp();
+      notify("Timezone saved."); showApp(); await route();
     }, "Save timezone");
   document.querySelector("#signout-button").addEventListener("click", signOut);
   document.querySelector("#skill-view-toggle").addEventListener("change", event => {
@@ -386,7 +428,7 @@ async function signOut() {
     if (!state.csrf) state.csrf = await api("/csrf");
     const response = await fetch("/logout", { method: "POST", credentials: "same-origin", headers: { [state.csrf.headerName]: state.csrf.token } });
     if (!response.ok) throw new Error("Could not sign out. Please try again.");
-    state.me = null; state.csrf = null; state.paths = []; state.graph?.destroy(); state.graph = null; location.hash = "#/";
+    state.me = null; state.csrf = null; state.paths = []; state.rewardPage = 0; state.graph?.destroy(); state.graph = null; location.hash = "#/";
     showLogin();
   } catch (error) { notify(error.message, "error"); }
 }
@@ -398,6 +440,17 @@ async function action(event) {
   try {
     switch (trigger.dataset.action) {
       case "retry": return boot();
+      case "reward-spend": return openRewardSpend();
+      case "reward-next": state.rewardPage++; return route();
+      case "reward-previous": state.rewardPage = Math.max(0, state.rewardPage - 1); return route();
+      case "reward-eligibility": {
+        trigger.disabled = true;
+        try {
+          await api(`/skills/${urlId(id)}`, { method: "PATCH", body: { rewardEligible: !state.skill.rewardEligible } });
+          notify("Reward eligibility updated for future sessions.");
+          return await route();
+        } finally { if (trigger.isConnected) trigger.disabled = false; }
+      }
       case "focus-start": {
         trigger.disabled = true;
         try {

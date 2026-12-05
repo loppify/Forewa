@@ -241,6 +241,45 @@ This log records the developer's work and learning for career reflection. It dis
 - The developer confirmed the requested real-service checks passed: sign-out/sign-in persistence of history, XP and level; second-tab active-session protection; a five-to-three-minute correction reflected in XP; stale-session recovery while allowing another start; and second-user session/XP isolation. This is developer-reported verification, not an assistant-run real-browser test.
 - Combined with the previously recorded PostgreSQL concurrency/XP tests and simulated-API browser walkthrough, the developer accepted the Sprint 2 exit gate. The precise 14-step script was not individually reported line by line. The implementation plan's next epic is Epic 4, Reward Economy; no Sprint 3 document has been created yet.
 
+## Sprint 3 Checkpoint 1 — assistant persistence implementation — 2026-12-03
+
+- The developer requested the start of Sprint 3. The assistant followed the already-present `Focus_Reward_Sprint_3.md` plan and preserved it. Pre-change baseline: `mvn clean test` **90 passed**, existing Node tests **5 passed**.
+- The assistant added forward-only V5 reward persistence: per-user/date accruals with versioning and named uniqueness/range constraints; signed earning adjustments and negative spends with required fields/type checks; owner-scoped accrual/history/balance queries; and a ledger entity without update/delete repository methods. No reward service, API, automatic earnings or backfill was introduced.
+- PostgreSQL/Testcontainers tests verify Flyway/Hibernate validation, accrual uniqueness/ranges/versioning, transaction signs and required fields, signed user-isolated totals, and bounded history ordering including identical timestamp tie-breaking. Post-change `mvn clean test`: **95 tests, 0 failures, 0 errors, 0 skipped**. V5 was tested against fresh containers; it has not been applied to the developer's persistent database by this work.
+- Next: the pure calculator in Checkpoint 2. The proposed correction-after-spending and historical-backfill policies (D3-01/D3-02) remain decisions to confirm before integrating reward writes or backfilling existing sessions.
+
+## Sprint 3 Checkpoint 2 — assistant calculator implementation — 2026-12-03
+
+- At the developer's request to continue, the assistant added a pure `RewardCalculator`. It derives integer cents from nonnegative credited minutes, caps earnings at 500 cents, and reports minutes to the next euro or null at the cap. The calculation bounds earned blocks before multiplication and accepts long inputs without overflow.
+- `mvn -Dtest=RewardCalculatorTest test` passed **17 tests, 0 failures, 0 errors, 0 skipped**, covering every documented boundary, next-reward values, 12+8 minutes, the cap, negative inputs and `Long.MAX_VALUE`. The full suite was not rerun for this isolated calculator change; the preceding Checkpoint 1 clean suite passed 95 tests.
+- This calculator is not yet connected to focus or the ledger. D3-01 and D3-02 remain open before reward writes or historical reconciliation.
+
+## Sprint 3 Checkpoint 3 — assistant eligibility implementation — 2026-12-04
+
+- At the developer's request to continue, the assistant exposed `rewardEligible` in skill create, PATCH, detail and list responses. The existing false default is preserved; omitted PATCH values remain unchanged, explicit false works, explicit null is rejected, and enabling a category returns the existing node-type error. Requests remain owner-scoped. The assistant updated the DTOs and service; the planned UI switch belongs to Checkpoint 8.
+- PostgreSQL-backed MockMvc coverage verifies creation/defaults, category and cross-user rejection, PATCH omission/false/null behavior, and start-time snapshots across eligibility toggles. Two completed sessions retain their respective eligibility snapshots and both contribute normal XP. An initial run exposed record deserialization treating an omitted field like null; setter-based request binding resolved it.
+- Verification: focused focus-session suite **47 passed**; `mvn clean test` **115 tests, 0 failures, 0 errors, 0 skipped**. This verifies snapshots and XP, not reward accrual, which remains a later checkpoint. D3-01/D3-02 remain unresolved before integrating reward writes or backfilling history.
+
+## Sprint 3 Checkpoint 4 — assistant accrual implementation — 2026-12-04
+
+- The developer accepted D3-01: an honest correction can produce a negative signed balance; spending must later be blocked until credit recovers. The developer accepted D3-02: include all historical eligible completed sessions using their saved date/eligibility snapshots, including archived skills. The Sprint 3 plan records both decisions; spending controls and historical reconciliation are still later checkpoints.
+- At the developer's request to continue, the assistant connected eligible focus finish, review completion and duration corrections to same-transaction daily accrual and signed ledger deltas. Lock order is focus row → user account row → accrual; the aggregate runs after flushing the focus change. Duplicate finish, ineligible sessions, discard and note-only edits do not add ledger entries. No backfill has been run.
+- PostgreSQL/MockMvc tests cover accumulated 12+8 minutes, threshold and cap corrections, signed deficits after an existing spend, date/user isolation, unchanged XP, stale review, discarded and ineligible sessions, barrier-synchronized simultaneous completions/corrections, and rollback of focus/accrual on real ledger constraint failures. Focused suite before the final test addition: **54 passed**; final `mvn clean test`: **123 tests, 0 failures, 0 errors, 0 skipped**.
+- Checkpoint 5 remains necessary before a real rollout: reconcile historical eligible sessions using the same user lock and delta calculation. The assistant has not applied the migration, reward writes or backfill to the developer's persistent database. Spend enforcement, coherent read APIs and UI remain later checkpoints.
+
+## Sprint 3 Checkpoints 5–9 — assistant implementation — 2026-12-05
+
+- At the developer's request to continue through the sprint, the assistant added restart-safe, operator-invoked historical reconciliation using the same per-user lock and daily delta logic. It includes archived skills and saved snapshots. Added serialized spend, coherent reward summary and bounded owner-scoped ledger history APIs, plus validation and `INSUFFICIENT_REWARD_BALANCE` handling. No automatic production backfill was run.
+- Extended the existing UI style with trainable-skill eligibility controls, reward balance/daily progress, signed/paged history, spending, deficit display and reward deltas for focus completion/correction. Spend amounts use exact decimal-string-to-cents conversion and an ambiguous network failure is not automatically retried.
+- Added PostgreSQL-backed coverage for repeat reconciliation, archived skills, separate users/dates, exact reward loop, validation, negative balance and recovery, simultaneous spends and correction/spend races. Added a fixed-clock timezone boundary test and Node coverage for cent parsing, escaping, deficits, pending submit and ambiguous spend failures. `mvn clean test` **130 tests, 0 failures, 0 errors, 0 skipped**; all **9 Node tests passed**; JavaScript syntax and `git diff --check` passed.
+- `mvn -DskipTests package` passed. The packaged reconciliation command was executed successfully against a separate disposable PostgreSQL container, which was stopped afterward; the command and rollout order are documented in the Sprint 3 plan. It has not been run against the developer's persistent database.
+- Sprint 3 is **not yet declared passed**: the plan requires the full earn/correct/spend UI scenario with the real backend and relogin. That real-service walkthrough has not been performed by the assistant. Reconcile historical data before enabling the reward-enabled application on the existing database.
+
+## Sprint 3 real-service exit confirmation — 2026-12-05
+
+- The developer confirmed that historical reconciliation was run on the existing database and that the real-service earn → correct → spend UI walkthrough, reload/sign-in persistence and second-user isolation checks passed. This is developer-reported verification; the assistant did not independently run the command or walkthrough against the persistent database.
+- Together with the previously recorded PostgreSQL-backed automated accounting/concurrency tests and Node UI tests, the developer accepted the Sprint 3 exit gate. Individual observed monetary values were not supplied in the report.
+
 ## Skills practiced
 
 - Java records, nullable wrapper types, UUID value equality, and exception classes.

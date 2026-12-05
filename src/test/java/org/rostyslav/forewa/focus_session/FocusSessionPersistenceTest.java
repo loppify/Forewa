@@ -12,6 +12,11 @@ import org.rostyslav.forewa.auth.UserAccount.UserAccountService;
 import org.rostyslav.forewa.common.error.GlobalExceptionHandler;
 import org.rostyslav.forewa.path.PathRepository;
 import org.rostyslav.forewa.path.PersonalPath;
+import org.rostyslav.forewa.reward.RewardDailyAccrualRepository;
+import org.rostyslav.forewa.reward.RewardTransaction;
+import org.rostyslav.forewa.reward.RewardTransactionRepository;
+import org.rostyslav.forewa.reward.RewardTransactionType;
+import org.rostyslav.forewa.reward.RewardReconciliationService;
 import org.rostyslav.forewa.skill.NodeType;
 import org.rostyslav.forewa.skill.SkillNode;
 import org.rostyslav.forewa.skill.SkillRepository;
@@ -24,6 +29,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
@@ -81,11 +87,14 @@ class FocusSessionPersistenceTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate transactions;
     @Autowired UserAccountService accounts;
-    @Autowired UserAccountRepository users;
+    @MockitoSpyBean UserAccountRepository users;
     @Autowired PathRepository paths;
     @Autowired SkillRepository skills;
     @Autowired GoalRepository goals;
     @MockitoSpyBean FocusSessionRepository sessions;
+    @Autowired RewardDailyAccrualRepository rewardAccruals;
+    @Autowired RewardTransactionRepository rewardTransactions;
+    @Autowired RewardReconciliationService reconciliation;
     @Autowired MockMvc mvc;
     @Autowired GlobalExceptionHandler errors;
     @PersistenceContext EntityManager entityManager;
@@ -200,6 +209,20 @@ class FocusSessionPersistenceTest {
                 Long.class, user.getId());
     }
 
+    private void assertReward(Fixture fixture, LocalDate date, int minutes, int cents, int entries) {
+        var accrual = rewardAccruals.findByUser_IdAndLocalDate(fixture.user().getId(), date).orElseThrow();
+        assertThat(accrual.getEligibleMinutes()).isEqualTo(minutes);
+        assertThat(accrual.getEarnedCents()).isEqualTo(cents);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM reward_transaction WHERE user_id = ? AND local_date = ?
+                AND type = 'FOCUS_EARNING_ADJUSTMENT'
+                """, Long.class, fixture.user().getId(), date)).isEqualTo((long) entries);
+        assertThat(jdbc.queryForObject("""
+                SELECT coalesce(sum(amount_cents), 0) FROM reward_transaction WHERE user_id = ? AND local_date = ?
+                AND type = 'FOCUS_EARNING_ADJUSTMENT'
+                """, Long.class, fixture.user().getId(), date)).isEqualTo((long) cents);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void freshStartPersistsServerTimestampAndRewardSnapshots(boolean rewardEligible) throws Exception {
@@ -222,6 +245,414 @@ class FocusSessionPersistenceTest {
         assertThat(session.getNote()).isEqualTo("Practice note");
         assertThat(session.getConfirmedSeconds()).isNull();
         assertThat(session.getCreditedMinutes()).isZero();
+    }
+
+    @Test
+    void skillRewardEligibilityDefaultsCanBeEnabledAndRejectInvalidInput() throws Exception {
+        Fixture fixture = fixture();
+        String path = "/api/v1/paths/" + fixture.skill().getPath().getId() + "/skills";
+        mvc.perform(post(path).with(loginAs(fixture.user())).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Default\",\"nodeType\":\"TRAINABLE\"}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.rewardEligible").value(false));
+        mvc.perform(post(path).with(loginAs(fixture.user())).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Eligible\",\"nodeType\":\"TRAINABLE\",\"rewardEligible\":true}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.rewardEligible").value(true));
+        mvc.perform(post(path).with(loginAs(fixture.user())).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Category\",\"nodeType\":\"CATEGORY\",\"rewardEligible\":true}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_NODE_TYPE"));
+        mvc.perform(post(path).with(loginAs(fixture.user())).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Null\",\"nodeType\":\"TRAINABLE\",\"rewardEligible\":null}"))
+                .andExpect(status().isBadRequest());
+
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":false}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rewardEligible").value(false));
+        skillPatch(fixture, fixture.skill().getId(), "{\"name\":\"Renamed\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rewardEligible").value(false));
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":true}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rewardEligible").value(true));
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":null}")
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/v1/skills/{id}", fixture.skill().getId()).with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rewardEligible").value(true));
+        mvc.perform(get(path).with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[?(@.name == 'Renamed')].rewardEligible").value(true));
+    }
+
+    @Test
+    void categoryAndForeignSkillCannotBeMadeRewardEligible() throws Exception {
+        Fixture owner = fixture();
+        Fixture other = fixture();
+        owner.skill().setNodeType(NodeType.CATEGORY);
+        owner.skill().setRewardEligible(false);
+        skills.save(owner.skill());
+        skillPatch(owner, owner.skill().getId(), "{\"rewardEligible\":true,\"name\":\"Changed\"}")
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_NODE_TYPE"));
+        skillPatch(other, owner.skill().getId(), "{\"rewardEligible\":true}")
+                .andExpect(status().isNotFound());
+        SkillNode saved = skills.findById(owner.skill().getId()).orElseThrow();
+        assertThat(saved.getRewardEligible()).isFalse();
+        assertThat(saved.getName()).isEqualTo("Practice");
+    }
+
+    @Test
+    void changingEligibilityAffectsOnlyFutureStartsAndBothSessionsEarnXp() throws Exception {
+        Fixture fixture = fixture();
+        addActiveGoal(fixture);
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":false}").andExpect(status().isOk());
+        start(fixture).andExpect(status().isOk());
+        UUID firstId = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow().getId();
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":true}").andExpect(status().isOk());
+        action(fixture, firstId, "finish", "{\"confirmedSeconds\":120}").andExpect(status().isOk());
+        start(fixture).andExpect(status().isOk());
+        UUID secondId = sessions.findByUserAndStatus(fixture.user(), FocusSessionStatus.ACTIVE).orElseThrow().getId();
+        skillPatch(fixture, fixture.skill().getId(), "{\"rewardEligible\":false}").andExpect(status().isOk());
+        action(fixture, secondId, "finish", "{\"confirmedSeconds\":180}").andExpect(status().isOk());
+
+        assertThat(sessions.findById(firstId).orElseThrow().isRewardEligibleSnapshot()).isFalse();
+        assertThat(sessions.findById(secondId).orElseThrow().isRewardEligibleSnapshot()).isTrue();
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(5));
+    }
+
+    @Test
+    void eligibleSessionsAccumulateAndCorrectionsAppendOnlyTheDifference() throws Exception {
+        Fixture fixture = fixture();
+        LocalDate date = FIXED_NOW.atZone(ZoneId.of("Europe/Berlin")).toLocalDate();
+        UUID first = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(720));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, first, "finish", "{\"confirmedSeconds\":720}").andExpect(status().isOk());
+            assertReward(fixture, date, 12, 0, 0);
+            UUID second = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(480));
+            action(fixture, second, "finish", "{\"confirmedSeconds\":480}").andExpect(status().isOk());
+            assertReward(fixture, date, 20, 100, 1);
+            action(fixture, second, "finish", "{\"confirmedSeconds\":3600}").andExpect(status().isOk());
+            assertReward(fixture, date, 20, 100, 1);
+            modify(fixture, second, "{\"confirmedSeconds\":540}").andExpect(status().isOk());
+            assertReward(fixture, date, 21, 100, 1);
+            modify(fixture, second, "{\"confirmedSeconds\":5280}").andExpect(status().isOk());
+            assertReward(fixture, date, 100, 500, 2);
+            modify(fixture, second, "{\"confirmedSeconds\":6000}").andExpect(status().isOk());
+            assertReward(fixture, date, 112, 500, 2);
+            modify(fixture, second, "{\"confirmedSeconds\":2880}").andExpect(status().isOk());
+            assertReward(fixture, date, 60, 300, 3);
+            assertThat(rewardTransactions.findByUser_IdOrderByCreatedAtDescIdDesc(fixture.user().getId(), PageRequest.of(0, 10)))
+                    .extracting(RewardTransaction::getAmountCents).containsExactlyInAnyOrder(100, 400, -200);
+        }
+    }
+
+    @Test
+    void ineligibleAndDiscardedSessionsDoNotAccrueAndReviewUsesSnapshotDate() throws Exception {
+        Fixture fixture = fixture();
+        fixture.skill().setRewardEligible(false);
+        skills.save(fixture.skill());
+        UUID ineligible = persist(fixture, FocusSessionStatus.ACTIVE, FIXED_NOW.minusSeconds(720));
+        try (var clock = mockStatic(Instant.class, CALLS_REAL_METHODS)) {
+            clock.when(Instant::now).thenReturn(FIXED_NOW);
+            action(fixture, ineligible, "finish", "{\"confirmedSeconds\":3600}").andExpect(status().isOk());
+        }
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isZero();
+        assertThat(rewardAccruals.findByUser_IdAndLocalDate(fixture.user().getId(), LocalDate.of(2026, 11, 26))).isEmpty();
+
+        fixture.skill().setRewardEligible(true);
+        UUID review = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW.minusSeconds(36001));
+        LocalDate snapshotDate = sessions.findById(review).orElseThrow().getRewardLocalDate();
+        fixture.user().setTimezone("America/Los_Angeles");
+        users.save(fixture.user());
+        action(fixture, review, "review", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        assertReward(fixture, snapshotDate, 20, 100, 1);
+        UUID discard = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW.minusSeconds(36001));
+        action(fixture, discard, "discard", null).andExpect(status().isOk());
+        assertReward(fixture, snapshotDate, 20, 100, 1);
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(80));
+    }
+
+    @Test
+    void rewardFailureRollsBackFocusAndAccrual() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        // The rejected insert is a real PostgreSQL constraint violation, not a mocked service error.
+        jdbc.execute("ALTER TABLE reward_transaction ADD CONSTRAINT ck_test_reject_100 CHECK (amount_cents <> 100) NOT VALID");
+        try {
+            assertThatThrownBy(() -> action(fixture, id, "finish", "{\"confirmedSeconds\":1200}"))
+                    .hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class);
+        } finally {
+            jdbc.execute("ALTER TABLE reward_transaction DROP CONSTRAINT ck_test_reject_100");
+        }
+        FocusSession session = sessions.findById(id).orElseThrow();
+        assertThat(session.getStatus()).isEqualTo(FocusSessionStatus.ACTIVE);
+        assertThat(session.getConfirmedSeconds()).isNull();
+        assertThat(session.getCreditedMinutes()).isZero();
+        assertThat(rewardAccruals.findByUser_IdAndLocalDate(fixture.user().getId(), session.getRewardLocalDate())).isEmpty();
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isZero();
+    }
+
+    @Test
+    void correctionLedgerFailureRollsBackExistingFocusAndAccrual() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":2400}").andExpect(status().isOk());
+        LocalDate date = sessions.findById(id).orElseThrow().getRewardLocalDate();
+        jdbc.execute("ALTER TABLE reward_transaction ADD CONSTRAINT ck_test_reject_negative CHECK (amount_cents > 0) NOT VALID");
+        try {
+            assertThatThrownBy(() -> modify(fixture, id, "{\"confirmedSeconds\":1200}"))
+                    .hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class);
+        } finally {
+            jdbc.execute("ALTER TABLE reward_transaction DROP CONSTRAINT ck_test_reject_negative");
+        }
+        assertThat(sessions.findById(id).orElseThrow().getConfirmedSeconds()).isEqualTo(2400);
+        assertReward(fixture, date, 40, 200, 1);
+    }
+
+    @Test
+    void correctionAfterSpendingRecordsTheDeficitWithoutChangingPastSpending() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(120));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":6000}").andExpect(status().isOk());
+        LocalDate date = sessions.findById(id).orElseThrow().getRewardLocalDate();
+        rewardTransactions.save(new RewardTransaction(fixture.user(), RewardTransactionType.SPEND, -500, null, "Book"));
+        modify(fixture, id, "{\"confirmedSeconds\":3600}").andExpect(status().isOk());
+        assertReward(fixture, date, 60, 300, 2);
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isEqualTo(-200);
+        assertThat(rewardTransactions.findByUser_IdOrderByCreatedAtDescIdDesc(fixture.user().getId(), PageRequest.of(0, 10)))
+                .extracting(RewardTransaction::getAmountCents).containsExactlyInAnyOrder(500, -500, -200);
+        modify(fixture, id, "{\"note\":\"Note only\"}").andExpect(status().isOk());
+        assertReward(fixture, date, 60, 300, 2);
+    }
+
+    @Test
+    void accrualsAreIndependentAcrossDatesAndUsers() throws Exception {
+        Fixture fixture = fixture();
+        Fixture other = fixture();
+        UUID first = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        UUID second = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW.plus(Duration.ofDays(1)));
+        UUID otherSession = persist(other, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        action(fixture, first, "review", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        action(fixture, second, "review", "{\"confirmedSeconds\":2400}").andExpect(status().isOk());
+        action(other, otherSession, "review", "{\"confirmedSeconds\":3600}").andExpect(status().isOk());
+        assertReward(fixture, LocalDate.of(2026, 11, 26), 20, 100, 1);
+        assertReward(fixture, LocalDate.of(2026, 11, 27), 40, 200, 1);
+        assertReward(other, LocalDate.of(2026, 11, 26), 60, 300, 1);
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isEqualTo(300);
+        assertThat(rewardTransactions.sumAmountCentsByUserId(other.user().getId())).isEqualTo(300);
+    }
+
+    @Test
+    void concurrentReviewCompletionsSerializeBeforeRecalculatingTheDay() throws Exception {
+        Fixture fixture = fixture();
+        UUID first = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        UUID second = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        CyclicBarrier beforeUserLock = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            beforeUserLock.await(10, TimeUnit.SECONDS);
+            return mockingDetails(invocation.getMock()).getMockCreationSettings().getDefaultAnswer().answer(invocation);
+        }).when(users).lockForReward(fixture.user().getId());
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var one = executor.submit(() -> action(fixture, first, "review", "{\"confirmedSeconds\":720}"));
+            var two = executor.submit(() -> action(fixture, second, "review", "{\"confirmedSeconds\":480}"));
+            one.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            two.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            assertReward(fixture, LocalDate.of(2026, 11, 26), 20, 100, 1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentCorrectionsOnDifferentSessionsDoNotLoseAnAdjustment() throws Exception {
+        Fixture fixture = fixture();
+        UUID first = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        UUID second = persist(fixture, FocusSessionStatus.REVIEW_REQUIRED, FIXED_NOW);
+        action(fixture, first, "review", "{\"confirmedSeconds\":600}").andExpect(status().isOk());
+        action(fixture, second, "review", "{\"confirmedSeconds\":600}").andExpect(status().isOk());
+        CyclicBarrier beforeUserLock = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            beforeUserLock.await(10, TimeUnit.SECONDS);
+            return mockingDetails(invocation.getMock()).getMockCreationSettings().getDefaultAnswer().answer(invocation);
+        }).when(users).lockForReward(fixture.user().getId());
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var one = executor.submit(() -> modify(fixture, first, "{\"confirmedSeconds\":1200}"));
+            var two = executor.submit(() -> modify(fixture, second, "{\"confirmedSeconds\":1200}"));
+            one.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            two.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            assertReward(fixture, LocalDate.of(2026, 11, 26), 40, 200, 2);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void historicalReconciliationIsRepeatSafeAndKeepsXpUnchanged() throws Exception {
+        Fixture fixture = fixture();
+        UUID first = persist(fixture, FocusSessionStatus.COMPLETED, FIXED_NOW);
+        UUID second = persist(fixture, FocusSessionStatus.COMPLETED, FIXED_NOW);
+        for (UUID id : List.of(first, second)) {
+            FocusSession session = sessions.findById(id).orElseThrow();
+            session.setConfirmedSeconds(600);
+            session.setCreditedMinutes(10);
+            sessions.save(session);
+        }
+        UUID discarded = persist(fixture, FocusSessionStatus.DISCARDED, FIXED_NOW);
+        FocusSession ignored = sessions.findById(discarded).orElseThrow();
+        ignored.setCreditedMinutes(100);
+        sessions.save(ignored);
+        fixture.skill().setRewardEligible(false);
+        UUID ineligible = persist(fixture, FocusSessionStatus.COMPLETED, FIXED_NOW);
+        FocusSession ineligibleSession = sessions.findById(ineligible).orElseThrow();
+        ineligibleSession.setCreditedMinutes(20);
+        sessions.save(ineligibleSession);
+        long xpBefore = sessions.characterXp(fixture.user().getId());
+
+        reconciliation.reconcileAll();
+        reconciliation.reconcileAll();
+        assertReward(fixture, LocalDate.of(2026, 11, 26), 20, 100, 1);
+        assertThat(sessions.characterXp(fixture.user().getId())).isEqualTo(xpBefore);
+        modify(fixture, first, "{\"confirmedSeconds\":0}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.rewardDeltaCents").value(-100));
+        assertReward(fixture, LocalDate.of(2026, 11, 26), 10, 0, 2);
+    }
+
+    @Test
+    void historicalReconciliationIncludesArchivedSkillsAcrossUsersAndDates() {
+        Fixture first = fixture();
+        Fixture second = fixture();
+        UUID firstDay = persist(first, FocusSessionStatus.COMPLETED, FIXED_NOW);
+        UUID nextDay = persist(first, FocusSessionStatus.COMPLETED, FIXED_NOW.plus(Duration.ofDays(1)));
+        UUID otherUser = persist(second, FocusSessionStatus.COMPLETED, FIXED_NOW);
+        for (UUID id : List.of(firstDay, nextDay, otherUser)) {
+            FocusSession session = sessions.findById(id).orElseThrow();
+            session.setConfirmedSeconds(1200);
+            session.setCreditedMinutes(20);
+            sessions.save(session);
+        }
+        SkillNode archived = skills.findById(first.skill().getId()).orElseThrow();
+        archived.setArchivedAt(Instant.now());
+        archived.setRewardEligible(false);
+        skills.save(archived);
+        reconciliation.reconcileAll();
+        reconciliation.reconcileAll();
+        assertReward(first, LocalDate.of(2026, 11, 26), 20, 100, 1);
+        assertReward(first, LocalDate.of(2026, 11, 27), 20, 100, 1);
+        assertReward(second, LocalDate.of(2026, 11, 26), 20, 100, 1);
+    }
+
+    @Test
+    void spendingValidationHistoryAndNegativeBalanceFollowTheLedger() throws Exception {
+        Fixture fixture = fixture();
+        Fixture other = fixture();
+        mvc.perform(get("/api/v1/rewards").with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.balanceCents").value(0))
+                .andExpect(jsonPath("$.minutesToNextReward").value(20));
+        for (String invalid : List.of("{\"amountCents\":0,\"description\":\"Book\"}",
+                "{\"amountCents\":-1,\"description\":\"Book\"}", "{\"amountCents\":1,\"description\":\"  \"}",
+                "{\"amountCents\":2147483648,\"description\":\"Book\"}", "{\"amountCents\":1.5,\"description\":\"Book\"}")) {
+            spend(fixture, invalid).andExpect(status().isBadRequest());
+        }
+        spend(fixture, "{\"amountCents\":1,\"description\":\"Book\"}")
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("INSUFFICIENT_REWARD_BALANCE"));
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(10));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":6000}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.rewardDeltaCents").value(500));
+        spend(fixture, "{\"amountCents\":500,\"description\":\"  Book  \"}")
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.amountCents").value(-500))
+                .andExpect(jsonPath("$.description").value("Book"));
+        modify(fixture, id, "{\"confirmedSeconds\":3600}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.rewardDeltaCents").value(-200));
+        mvc.perform(get("/api/v1/rewards").with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.balanceCents").value(-200))
+                .andExpect(jsonPath("$.earnedCentsToday").value(300));
+        spend(fixture, "{\"amountCents\":1,\"description\":\"Book\"}").andExpect(status().isConflict());
+        mvc.perform(get("/api/v1/rewards/transactions").with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3));
+        mvc.perform(get("/api/v1/rewards/transactions").with(loginAs(other.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/v1/rewards/transactions?page=0&size=1").with(loginAs(fixture.user())))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1));
+        mvc.perform(get("/api/v1/rewards/transactions?size=101").with(loginAs(fixture.user())))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/v1/rewards")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/v1/rewards/spends").with(loginAs(fixture.user()))
+                .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void concurrentSpendsCannotOverdraw() throws Exception {
+        Fixture fixture = fixture();
+        rewardTransactions.save(new RewardTransaction(fixture.user(), RewardTransactionType.FOCUS_EARNING_ADJUSTMENT,
+                100, LocalDate.of(2026, 11, 26), null));
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            barrier.await(10, TimeUnit.SECONDS);
+            return mockingDetails(invocation.getMock()).getMockCreationSettings().getDefaultAnswer().answer(invocation);
+        }).when(users).lockForReward(fixture.user().getId());
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var one = executor.submit(() -> spend(fixture, "{\"amountCents\":100,\"description\":\"First\"}"));
+            var two = executor.submit(() -> spend(fixture, "{\"amountCents\":100,\"description\":\"Second\"}"));
+            assertThat(List.of(one.get(20, TimeUnit.SECONDS), two.get(20, TimeUnit.SECONDS)))
+                    .extracting(result -> result.andReturn().getResponse().getStatus()).containsExactlyInAnyOrder(201, 409);
+            assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isZero();
+        } finally { executor.shutdownNow(); }
+    }
+
+    @Test
+    void simultaneousCorrectionAndSpendSerializeAgainstTheSameBalance() throws Exception {
+        Fixture fixture = fixture();
+        UUID id = persist(fixture, FocusSessionStatus.ACTIVE, Instant.now().minusSeconds(10));
+        action(fixture, id, "finish", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            barrier.await(10, TimeUnit.SECONDS);
+            return mockingDetails(invocation.getMock()).getMockCreationSettings().getDefaultAnswer().answer(invocation);
+        }).when(users).lockForReward(fixture.user().getId());
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var correction = executor.submit(() -> modify(fixture, id, "{\"confirmedSeconds\":0}"));
+            var purchase = executor.submit(() -> spend(fixture, "{\"amountCents\":100,\"description\":\"Book\"}"));
+            correction.get(20, TimeUnit.SECONDS).andExpect(status().isOk());
+            int purchaseStatus = purchase.get(20, TimeUnit.SECONDS).andReturn().getResponse().getStatus();
+            assertThat(purchaseStatus).isIn(201, 409);
+            assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId()))
+                    .isEqualTo(purchaseStatus == 201 ? -100 : 0);
+            assertReward(fixture, sessions.findById(id).orElseThrow().getRewardLocalDate(), 0, 0, 2);
+        } finally { executor.shutdownNow(); }
+    }
+
+    @Test
+    void completeRewardLoopReconcilesEarningsSpendingCorrectionsAndDeficitRecovery() throws Exception {
+        Fixture fixture = fixture();
+        Instant now = Instant.now();
+        LocalDate date = now.atZone(ZoneId.of("Europe/Berlin")).toLocalDate();
+        UUID first = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, first, "finish", "{\"confirmedSeconds\":720}").andExpect(status().isOk());
+        UUID second = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, second, "finish", "{\"confirmedSeconds\":480}").andExpect(status().isOk());
+        UUID longSession = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, longSession, "finish", "{\"confirmedSeconds\":4800}").andExpect(status().isOk());
+        assertReward(fixture, date, 100, 500, 2);
+        fixture.skill().setRewardEligible(false);
+        UUID ineligible = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, ineligible, "finish", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(120));
+        spend(fixture, "{\"amountCents\":200,\"description\":\"Book\"}").andExpect(status().isCreated());
+        modify(fixture, longSession, "{\"confirmedSeconds\":2400}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.rewardDeltaCents").value(-200));
+        assertReward(fixture, date, 60, 300, 3);
+        spend(fixture, "{\"amountCents\":200,\"description\":\"Too much\"}").andExpect(status().isConflict());
+        spend(fixture, "{\"amountCents\":100,\"description\":\"Tea\"}").andExpect(status().isCreated());
+        modify(fixture, longSession, "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isEqualTo(-100);
+        fixture.skill().setRewardEligible(true);
+        UUID recovery = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, recovery, "finish", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isZero();
+        UUID later = persist(fixture, FocusSessionStatus.ACTIVE, now.minusSeconds(1));
+        action(fixture, later, "finish", "{\"confirmedSeconds\":1200}").andExpect(status().isOk());
+        assertReward(fixture, date, 80, 400, 6);
+        assertThat(rewardTransactions.sumAmountCentsByUserId(fixture.user().getId())).isEqualTo(100);
+        progress(fixture, "/progress/character").andExpect(jsonPath("$.xp").value(100));
     }
 
     @Test
@@ -869,8 +1300,18 @@ class FocusSessionPersistenceTest {
                 .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
+    private ResultActions skillPatch(Fixture fixture, UUID id, String body) throws Exception {
+        return mvc.perform(patch("/api/v1/skills/{id}", id).with(loginAs(fixture.user())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
     private ResultActions progress(Fixture fixture, String path) throws Exception {
         return mvc.perform(get("/api/v1" + path).with(loginAs(fixture.user()))).andExpect(status().isOk());
+    }
+
+    private ResultActions spend(Fixture fixture, String body) throws Exception {
+        return mvc.perform(post("/api/v1/rewards/spends").with(loginAs(fixture.user())).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     private RequestPostProcessor loginAs(UserAccount user) {

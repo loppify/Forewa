@@ -11,6 +11,14 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+    @ExceptionHandler(InsufficientRewardBalance.class)
+    public ProblemDetail handleInsufficientRewardBalance(InsufficientRewardBalance e) {
+        ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.CONFLICT);
+        problem.setTitle("Insufficient reward balance");
+        problem.setDetail("Your reward balance is too low for this spending entry.");
+        problem.setProperty("code", "INSUFFICIENT_REWARD_BALANCE");
+        return problem;
+    }
     @ExceptionHandler(IllegalTimeZone.class)
     public ProblemDetail handleIllegalTimeZoneException(IllegalTimeZone e) {
         ProblemDetail problem = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);

@@ -9,6 +9,7 @@ public record SkillNodeResponse(
         NodeType nodeType,
         String name,
         String description,
-        int sortOrder
+        int sortOrder,
+        boolean rewardEligible
 ) {
 }
